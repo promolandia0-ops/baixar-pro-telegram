@@ -16,6 +16,7 @@
       <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
       <intent-filter><action android:name="android.intent.action.SEND"/><category android:name="android.intent.category.DEFAULT"/><data android:mimeType="text/plain"/></intent-filter>
     </activity>
+    <service android:name=".core.MagnetService" android:foregroundServiceType="dataSync" android:exported="false"/>
     <service android:name=".core.WorkService" android:foregroundServiceType="dataSync|specialUse" android:exported="false">
       <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Varredura de site e download escolhidos pelo usuário (continua com a tela apagada)."/>
     </service>

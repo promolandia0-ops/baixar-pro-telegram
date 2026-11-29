@@ -4,7 +4,7 @@ val ks = Properties().apply { val f = rootProject.file("keystore/keystore.proper
 android {
   namespace = "br.geracaoai.baixartg"
   compileSdk = 35
-  defaultConfig { applicationId = "br.geracaoai.baixartg"; minSdk = 30; targetSdk = 35; versionCode = 53 + (project.findProperty("vcRun")?.toString()?.toIntOrNull() ?: 0); versionName = "1.9.51"
+  defaultConfig { applicationId = "br.geracaoai.baixartg"; minSdk = 30; targetSdk = 35; versionCode = 53 + (project.findProperty("vcRun")?.toString()?.toIntOrNull() ?: 0); versionName = "1.10.0"
     ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") } }
   signingConfigs { create("ci") { storeFile = rootProject.file("ci-debug.keystore"); storePassword = "android"; keyAlias = "androiddebugkey"; keyPassword = "android" } }
   signingConfigs { create("release") { if (ks.isNotEmpty()) { storeFile = rootProject.file(ks["storeFile"] as String); storePassword = ks["storePassword"] as String; keyAlias = ks["keyAlias"] as String; keyPassword = ks["keyPassword"] as String } } }
@@ -29,6 +29,9 @@ dependencies {
   implementation("io.github.tdlib-android:core:0.1.1")
   implementation("com.squareup.okhttp3:okhttp:4.12.0")
   implementation("org.jsoup:jsoup:1.18.1")
+  // torrent (magnet)
+  implementation("org.libtorrent4j:libtorrent4j-android-arm64:2.1.0-39")
+  implementation("org.libtorrent4j:libtorrent4j-android-arm:2.1.0-39")
   testImplementation("junit:junit:4.13.2")
   testImplementation("org.json:json:20240303")
 }

@@ -223,8 +223,20 @@ private val listPad = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bott
 @Composable
 fun HomeTab(text: MutableState<String>, goQueue: () -> Unit) {
     val phase by Jobs.phase.collectAsState(); val busy = phase == Phase.CRAWLING || phase == Phase.RUNNING
-    val links = remember(text.value) { Jobs.parseLinks(text.value) }
+    val magnets = remember(text.value) { br.geracaoai.baixartg.core.Magnet.achar(text.value) }
+    val links = remember(text.value) { Jobs.parseLinks(text.value.replace(Regex("""magnet:\?[^\s"'<>]+""", RegexOption.IGNORE_CASE), " ")) }
+    val ctxHome = androidx.compose.ui.platform.LocalContext.current
     LazyColumn(Modifier.fillMaxSize(), contentPadding = listPad, verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        if (magnets.isNotEmpty()) item {
+            BigButton(if (magnets.size > 1) "Baixar ${magnets.size} torrents (magnet)" else "Baixar torrent (magnet)", Icons.Rounded.Download, true) {
+                magnets.forEach { br.geracaoai.baixartg.core.Magnet.adicionar(ctxHome, it) }
+                text.value = text.value.replace(Regex("""magnet:\?[^\s"'<>]+""", RegexOption.IGNORE_CASE), "").trim()
+                goQueue()
+            }
+            Spacer(Modifier.height(6.dp))
+            Text("Baixa os vídeos do torrent no celular, manda pro Telegram e apaga do celular. A velocidade depende de quantas pessoas têm o arquivo (seeds).",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         item { Section("Baixar vídeos", "Cole um ou vários links (um por linha). Qualidade original, sem compressão. Se o link for uma listagem de vídeos, o app abre cada card e pega o vídeo (nunca a capa). Só vídeos — fotos não entram.", Icons.Rounded.Download) }
         item { LinkField(text.value, { text.value = it }, !busy, multi = true, label = "Links dos vídeos ou páginas") }
         item {
@@ -381,7 +393,17 @@ fun QueueTab() {
     val query = rememberSaveable { mutableStateOf("") }
     val pItems by Pipeline.items.collectAsState()
     val pFilter = rememberSaveable { mutableStateOf(0) }
+    val mJobs by br.geracaoai.baixartg.core.Magnet.jobs.collectAsState()
     LazyColumn(Modifier.fillMaxSize(), contentPadding = listPad, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (mJobs.isNotEmpty()) {
+            item(key = "mag-head") {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Torrents (magnet)", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                    TextButton({ br.geracaoai.baixartg.core.Magnet.limparFeitos() }) { Text("Limpar concluídos") }
+                }
+            }
+            items(mJobs, key = { "mag" + it.id }) { j -> MagnetRow(j) }
+        }
         if (pItems.isNotEmpty()) pipelinePanel(pItems, pFilter)
         if (items.isEmpty()) {
             if (pItems.isEmpty()) item { if (phase == Phase.CRAWLING) ScanProgress() else EmptyState(Icons.Rounded.Downloading, "Fila vazia", "Cole um link em Início, Varrer tudo ou Filtrar.") }
@@ -904,4 +926,28 @@ fun SettingsGroup(title: String, icon: ImageVector, content: @Composable ColumnS
 fun SwitchRow(t: String, d: String, v: Boolean, on: (Boolean) -> Unit) = Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
     Column(Modifier.weight(1f)) { Text(t, style = MaterialTheme.typography.bodyLarge); Text(d, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
     Spacer(Modifier.width(12.dp)); Switch(v, on)
+}
+
+
+@Composable
+private fun MagnetRow(j: br.geracaoai.baixartg.core.Magnet.Job) {
+    val cs = MaterialTheme.colorScheme
+    val M = br.geracaoai.baixartg.core.Magnet
+    Surface(color = cs.surfaceContainerLow, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp)) {
+            Text(j.nome, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+            val linha = when (j.fase) {
+                M.Fase.METADADOS -> j.msg.ifBlank { "Lendo o magnet…" }
+                M.Fase.BAIXANDO -> "${(j.prog * 100).toInt()}% • ${M.fmt(j.baixado)} de ${M.fmt(j.total)} • ${M.fmt(j.velocidade)}/s • ${j.seeds} seeds, ${j.peers} conexões"
+                M.Fase.ENVIANDO -> j.msg.ifBlank { "Enviando pro Telegram…" }
+                M.Fase.PRONTO -> "✓ " + j.msg
+                M.Fase.ERRO -> "falhou: " + j.msg
+                M.Fase.PARADO -> j.msg
+            }
+            Text(linha, style = MaterialTheme.typography.bodySmall, color = if (j.fase == M.Fase.ERRO) cs.error else cs.onSurfaceVariant)
+            if (j.fase == M.Fase.BAIXANDO) { Spacer(Modifier.height(4.dp)); LinearProgressIndicator(progress = { j.prog }, Modifier.fillMaxWidth()) }
+            else if (j.fase == M.Fase.METADADOS || j.fase == M.Fase.ENVIANDO) { Spacer(Modifier.height(4.dp)); LinearProgressIndicator(Modifier.fillMaxWidth()) }
+            if (j.fase == M.Fase.METADADOS || j.fase == M.Fase.BAIXANDO) TextButton({ M.parar(j.id) }) { Text("Parar") }
+        }
+    }
 }
