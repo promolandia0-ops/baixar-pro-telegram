@@ -107,16 +107,32 @@ object Magnet {
         s.start(SessionParams().also { it.setPosixDiskIO() })
         runCatching {
             val p = s.settings()
-            p.setInteger(settings_pack.int_types.connections_limit.swigValue(), 500)
-            p.setInteger(settings_pack.int_types.active_downloads.swigValue(), 6)
-            p.setInteger(settings_pack.int_types.active_limit.swigValue(), 12)
-            p.setInteger(settings_pack.int_types.unchoke_slots_limit.swigValue(), 16)
-            p.setInteger(settings_pack.int_types.upload_rate_limit.swigValue(), 512 * 1024)   // um pouco de envio: os outros devolvem mais rápido
-            p.setInteger(settings_pack.int_types.download_rate_limit.swigValue(), 0)
-            p.setBoolean(settings_pack.bool_types.enable_dht.swigValue(), true)
-            p.setBoolean(settings_pack.bool_types.enable_lsd.swigValue(), true)
-            p.setBoolean(settings_pack.bool_types.announce_to_all_trackers.swigValue(), true)
-            p.setBoolean(settings_pack.bool_types.announce_to_all_tiers.swigValue(), true)
+            fun i(k: settings_pack.int_types, v: Int) { runCatching { p.setInteger(k.swigValue(), v) } }
+            fun b(k: settings_pack.bool_types, v: Boolean) { runCatching { p.setBoolean(k.swigValue(), v) } }
+            // Sem freios: feito para Wi-Fi rápido (centenas de Mbps). Quem limita é o número de seeds do torrent.
+            i(settings_pack.int_types.download_rate_limit, 0)            // download sem limite
+            i(settings_pack.int_types.upload_rate_limit, 0)              // envio sem limite: os outros retribuem mais rápido
+            i(settings_pack.int_types.connections_limit, 1000)
+            i(settings_pack.int_types.connection_speed, 500)             // abre conexões novas bem mais rápido
+            i(settings_pack.int_types.torrent_connect_boost, 100)
+            i(settings_pack.int_types.peer_connect_timeout, 7)
+            i(settings_pack.int_types.active_downloads, 8)
+            i(settings_pack.int_types.active_limit, 16)
+            i(settings_pack.int_types.unchoke_slots_limit, 40)
+            i(settings_pack.int_types.max_out_request_queue, 1500)       // pede muitos pedaços de cada vez para cada fonte
+            i(settings_pack.int_types.max_allowed_in_request_queue, 2000)
+            i(settings_pack.int_types.aio_threads, 16)                    // grava no disco em paralelo (UFS 4.0 aguenta)
+            i(settings_pack.int_types.hashing_threads, 4)
+            i(settings_pack.int_types.max_queued_disk_bytes, 128 * 1024 * 1024)
+            i(settings_pack.int_types.send_buffer_watermark, 8 * 1024 * 1024)
+            i(settings_pack.int_types.send_buffer_low_watermark, 1024 * 1024)
+            i(settings_pack.int_types.send_buffer_watermark_factor, 150)
+            i(settings_pack.int_types.recv_socket_buffer_size, 4 * 1024 * 1024)
+            i(settings_pack.int_types.send_socket_buffer_size, 4 * 1024 * 1024)
+            b(settings_pack.bool_types.enable_dht, true)
+            b(settings_pack.bool_types.enable_lsd, true)
+            b(settings_pack.bool_types.announce_to_all_trackers, true)
+            b(settings_pack.bool_types.announce_to_all_tiers, true)
             s.applySettings(p)
         }
         sessao = s
