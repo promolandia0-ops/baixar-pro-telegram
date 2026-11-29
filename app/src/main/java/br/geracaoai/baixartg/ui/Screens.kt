@@ -930,24 +930,23 @@ fun SwitchRow(t: String, d: String, v: Boolean, on: (Boolean) -> Unit) = Row(Mod
 
 
 @Composable
-private fun MagnetRow(j: br.geracaoai.baixartg.core.Magnet.Job) {
+private fun MagnetRow(j: br.geracaoai.baixartg.core.Magnet.Tarefa) {
     val cs = MaterialTheme.colorScheme
-    val M = br.geracaoai.baixartg.core.Magnet
     Surface(color = cs.surfaceContainerLow, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp)) {
             Text(j.nome, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
             val linha = when (j.fase) {
-                M.Fase.METADADOS -> j.msg.ifBlank { "Lendo o magnet…" }
-                M.Fase.BAIXANDO -> "${(j.prog * 100).toInt()}% • ${M.fmt(j.baixado)} de ${M.fmt(j.total)} • ${M.fmt(j.velocidade)}/s • ${j.seeds} seeds, ${j.peers} conexões"
-                M.Fase.ENVIANDO -> j.msg.ifBlank { "Enviando pro Telegram…" }
-                M.Fase.PRONTO -> "✓ " + j.msg
-                M.Fase.ERRO -> "falhou: " + j.msg
-                M.Fase.PARADO -> j.msg
+                br.geracaoai.baixartg.core.Magnet.Fase.METADADOS -> j.msg.ifBlank { "Lendo o magnet…" }
+                br.geracaoai.baixartg.core.Magnet.Fase.BAIXANDO -> "${(j.prog * 100).toInt()}% • ${br.geracaoai.baixartg.core.Magnet.fmt(j.baixado)} de ${br.geracaoai.baixartg.core.Magnet.fmt(j.total)} • ${br.geracaoai.baixartg.core.Magnet.fmt(j.velocidade)}/s • ${j.seeds} seeds, ${j.peers} conexões"
+                br.geracaoai.baixartg.core.Magnet.Fase.ENVIANDO -> j.msg.ifBlank { "Enviando pro Telegram…" }
+                br.geracaoai.baixartg.core.Magnet.Fase.PRONTO -> "✓ " + j.msg
+                br.geracaoai.baixartg.core.Magnet.Fase.ERRO -> "falhou: " + j.msg
+                br.geracaoai.baixartg.core.Magnet.Fase.PARADO -> j.msg
             }
-            Text(linha, style = MaterialTheme.typography.bodySmall, color = if (j.fase == M.Fase.ERRO) cs.error else cs.onSurfaceVariant)
-            if (j.fase == M.Fase.BAIXANDO) { Spacer(Modifier.height(4.dp)); LinearProgressIndicator(progress = { j.prog }, Modifier.fillMaxWidth()) }
-            else if (j.fase == M.Fase.METADADOS || j.fase == M.Fase.ENVIANDO) { Spacer(Modifier.height(4.dp)); LinearProgressIndicator(Modifier.fillMaxWidth()) }
-            if (j.fase == M.Fase.METADADOS || j.fase == M.Fase.BAIXANDO) TextButton({ M.parar(j.id) }) { Text("Parar") }
+            Text(linha, style = MaterialTheme.typography.bodySmall, color = if (j.fase == br.geracaoai.baixartg.core.Magnet.Fase.ERRO) cs.error else cs.onSurfaceVariant)
+            if (j.fase == br.geracaoai.baixartg.core.Magnet.Fase.BAIXANDO) { Spacer(Modifier.height(4.dp)); LinearProgressIndicator(progress = { j.prog }, Modifier.fillMaxWidth()) }
+            else if (j.fase == br.geracaoai.baixartg.core.Magnet.Fase.METADADOS || j.fase == br.geracaoai.baixartg.core.Magnet.Fase.ENVIANDO) { Spacer(Modifier.height(4.dp)); LinearProgressIndicator(Modifier.fillMaxWidth()) }
+            if (j.fase == br.geracaoai.baixartg.core.Magnet.Fase.METADADOS || j.fase == br.geracaoai.baixartg.core.Magnet.Fase.BAIXANDO) TextButton({ br.geracaoai.baixartg.core.Magnet.parar(j.id) }) { Text("Parar") }
         }
     }
 }

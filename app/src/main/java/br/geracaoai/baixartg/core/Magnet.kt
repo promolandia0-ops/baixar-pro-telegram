@@ -31,13 +31,13 @@ import java.util.concurrent.Executors
  */
 object Magnet {
     enum class Fase { METADADOS, BAIXANDO, ENVIANDO, PRONTO, ERRO, PARADO }
-    data class Job(
+    data class Tarefa(
         val id: Long, val magnet: String, val nome: String, val fase: Fase = Fase.METADADOS,
         val baixado: Long = 0, val total: Long = 0, val velocidade: Long = 0, val peers: Int = 0, val seeds: Int = 0,
         val arquivos: Int = 0, val enviados: Int = 0, val msg: String = "",
     ) { val prog get() = if (total > 0) (baixado.toFloat() / total).coerceIn(0f, 1f) else 0f }
 
-    val jobs = MutableStateFlow<List<Job>>(emptyList())
+    val jobs = MutableStateFlow<List<Tarefa>>(emptyList())
     private lateinit var app: Context
     private val nativo = Executors.newSingleThreadExecutor { Thread(it, "magnet-nativo") }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -60,14 +60,14 @@ object Magnet {
     fun achar(texto: String): List<String> = Regex("""magnet:\?[^\s"'<>]+""", RegexOption.IGNORE_CASE).findAll(texto).map { it.value }.distinct().toList()
 
     private fun nomeDe(m: String) = Regex("""[?&]dn=([^&]+)""").find(m)?.groupValues?.get(1)?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) } ?: "Torrent"
-    private fun set(id: Long, f: (Job) -> Job) = jobs.update { l -> l.map { if (it.id == id) f(it) else it } }
+    private fun set(id: Long, f: (Tarefa) -> Tarefa) = jobs.update { l -> l.map { if (it.id == id) f(it) else it } }
     private fun pasta() = File(app.getExternalFilesDir(null) ?: app.filesDir, "torrents").apply { mkdirs() }
 
     fun adicionar(c: Context, magnet: String) {
         app = c.applicationContext
         if (jobs.value.any { it.magnet == magnet && it.fase !in setOf(Fase.PRONTO, Fase.ERRO, Fase.PARADO) }) return
         val id = nextId++
-        jobs.update { it + Job(id, magnet, nomeDe(magnet)) }
+        jobs.update { it + Tarefa(id, magnet, nomeDe(magnet)) }
         MagnetService.iniciar(app)
         nativo.execute {
             try {
