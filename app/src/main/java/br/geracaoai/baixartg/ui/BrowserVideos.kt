@@ -289,6 +289,15 @@ object BrowserDetect {
     private val keys = HashMap<String, String>()
 
     private val seenCardThumbs = HashSet<String>()
+
+    /** "Limpar tudo": some com os vídeos achados; os desta página não voltam (já foram vistos), só os de páginas novas. */
+    fun limparLista() {
+        jobs.values.forEach { runCatching { it.cancel() } }; jobs.clear()
+        list.clear(); pending.intValue = 0
+    }
+    /** "Limpar tudo" das fotos: somem e não voltam ao rolar a mesma página. */
+    fun limparFotos() { photos.clear() }
+
     fun reset() {
         loadedHosts.clear(); relaunched = 0
         synchronized(seenCards) {
@@ -1230,8 +1239,11 @@ fun BrowserVideosSheet(onDismiss: () -> Unit, onSent: (String) -> Unit, onLoadAl
                 val loadAllOn by BrowserLoadMore.running
                 val loadAllStatus by BrowserLoadMore.status
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilledTonalButton({ BrowserDetect.setAll(true) }, Modifier.weight(1f), enabled = checked.size < total) { Text("Marcar todos", maxLines = 1) }
-                    OutlinedButton({ BrowserDetect.setAll(false) }, Modifier.weight(1f), enabled = checked.isNotEmpty()) { Text("Desmarcar todos", maxLines = 1) }
+                    val pp = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
+                    FilledTonalButton({ BrowserDetect.setAll(true) }, Modifier.weight(1f), enabled = checked.size < total, contentPadding = pp) { Text("Marcar todos", maxLines = 1) }
+                    OutlinedButton({ BrowserDetect.setAll(false) }, Modifier.weight(1f), enabled = checked.isNotEmpty(), contentPadding = pp) { Text("Desmarcar", maxLines = 1) }
+                    OutlinedButton({ BrowserDetect.limparLista() }, Modifier.weight(1f), enabled = total > 0, contentPadding = pp,
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("Limpar tudo", maxLines = 1) }
                 }
                 if (loadAllOn) {
                     Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1280,8 +1292,11 @@ fun BrowserVideosSheet(onDismiss: () -> Unit, onSent: (String) -> Unit, onLoadAl
                 val busyPh by BrowserDetect.photoBusy
                 if (ph.isEmpty()) Text(if (busyPh > 0) "Conferindo as fotos desta página…" else "Nenhuma foto nesta página ainda. Role a página para carregar as fotos.", style = MaterialTheme.typography.bodySmall)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilledTonalButton({ BrowserDetect.setAllPhotos(true) }, Modifier.weight(1f), enabled = phChecked.size < ph.size) { Text("Marcar todos", maxLines = 1) }
-                    OutlinedButton({ BrowserDetect.setAllPhotos(false) }, Modifier.weight(1f), enabled = phChecked.isNotEmpty()) { Text("Desmarcar todos", maxLines = 1) }
+                    val pp = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
+                    FilledTonalButton({ BrowserDetect.setAllPhotos(true) }, Modifier.weight(1f), enabled = phChecked.size < ph.size, contentPadding = pp) { Text("Marcar todos", maxLines = 1) }
+                    OutlinedButton({ BrowserDetect.setAllPhotos(false) }, Modifier.weight(1f), enabled = phChecked.isNotEmpty(), contentPadding = pp) { Text("Desmarcar", maxLines = 1) }
+                    OutlinedButton({ BrowserDetect.limparFotos() }, Modifier.weight(1f), enabled = ph.isNotEmpty(), contentPadding = pp,
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("Limpar tudo", maxLines = 1) }
                 }
                 Button({ BrowserDetect.sendPhotos(phChecked, onSent) }, Modifier.fillMaxWidth().padding(top = 4.dp), enabled = phChecked.isNotEmpty()) {
                     Icon(Icons.Rounded.Download, null); Spacer(Modifier.width(8.dp)); Text("Baixar marcados (${phChecked.size})") }
