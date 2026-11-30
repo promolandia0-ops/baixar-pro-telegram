@@ -822,7 +822,7 @@ object Pipeline {
             if (meta != null) {
                 Trail.add(listOf(f.url, t.page, f.page), "arquivo conferido", "${if (meta.w > 0) "${meta.w}x${meta.h}" else "resolução ?"} • ${meta.durMs / 1000}s")
                 val min = Prefs.minHeight
-                if (min > 0 && meta.short in 1 until min) {
+                if (!t.force && min > 0 && meta.short in 1 until min) {
                     markSkipped(t, "qualidade ${meta.short}p (abaixo de ${min}p) — pulado", ks)
                     return
                 }

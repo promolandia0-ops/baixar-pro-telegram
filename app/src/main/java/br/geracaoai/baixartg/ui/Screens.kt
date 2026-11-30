@@ -446,8 +446,8 @@ fun LazyListScope.pipelinePanel(l: List<Pipeline.PItem>, filter: MutableState<In
         ElevatedCard(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium) { Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Fila de envio do Navegador", style = MaterialTheme.typography.titleMedium)
             Row { Stat("$done", "enviados", Modifier.weight(1f)); Stat("${waiting + activeNow}", "ativos/fila", Modifier.weight(1f)); Stat("${fail + analyzing}", "falharam", Modifier.weight(1f))
-                if (skip > 0) Stat("$skip", "repetidos", Modifier.weight(1f).clickable { filter.value = 7 }) }
-            if (skip > 0) Text("Repetidos = baixados mas não enviados porque parecem um vídeo já enviado. Toque em \"repetidos\" pra ver; se não forem, use \"Baixar repetidos mesmo assim\".",
+                if (skip > 0) Stat("$skip", "pulados", Modifier.weight(1f).clickable { filter.value = 7 }) }
+            if (skip > 0) Text("Pulados = baixados mas não enviados: parecem um vídeo já enviado, ou estão abaixo da qualidade mínima (Ajustes). Toque em \"pulados\" pra ver o motivo; \"Enviar os pulados mesmo assim\" ignora as duas regras.",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Text("$nVideos vídeo${if (nVideos == 1) "" else "s"} • $nPhotos foto${if (nPhotos == 1) "" else "s"}", style = MaterialTheme.typography.bodyMedium)
             LinearProgressIndicator(progress = { if (l.isEmpty()) 0f else (done + fail + skip + cancel).toFloat() / l.size }, Modifier.fillMaxWidth().height(6.dp), strokeCap = androidx.compose.ui.graphics.StrokeCap.Round)
@@ -472,7 +472,7 @@ fun LazyListScope.pipelinePanel(l: List<Pipeline.PItem>, filter: MutableState<In
                 OutlinedButton({ clearWhich = "menu" }, Modifier.weight(1f)) { Text("Limpar", maxLines = 1) }
             }
             if (skip > 0) {
-                FilledTonalButton({ Pipeline.forceSendAllSkipped() }, Modifier.fillMaxWidth()) { Text("Baixar repetidos mesmo assim", maxLines = 1) }
+                FilledTonalButton({ Pipeline.forceSendAllSkipped() }, Modifier.fillMaxWidth()) { Text("Enviar os pulados mesmo assim", maxLines = 1) }
             }
         } }
         if (confirm) AlertDialog(onDismissRequest = { confirm = false }, title = { Text("Cancelar tudo?") },
@@ -547,7 +547,7 @@ private fun FailDiagPanel(items: List<Pipeline.PItem>) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PipeChips(filter: MutableState<Int>, cnt: IntArray) {
-    val names = listOf("Todos", "Em andamento", "Na fila", "Enviados", "Falhas", "Vídeos", "Fotos", "Repetidos", "Em análise", "Cancelados")
+    val names = listOf("Todos", "Em andamento", "Na fila", "Enviados", "Falhas", "Vídeos", "Fotos", "Pulados", "Em análise", "Cancelados")
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         names.forEachIndexed { i, n ->
             FilterChip(selected = filter.value == i, onClick = { filter.value = i }, label = { Text("$n (${cnt[i]})", maxLines = 1) })
@@ -573,7 +573,7 @@ fun PipeRow(t: Pipeline.PItem) {
                     Pipeline.PS.UP -> if (t.msg.startsWith("Esperando")) t.msg else "enviando $pct%" + speedTxt(t.speed)
                     Pipeline.PS.DONE -> "enviado" + (if (t.msg.isNotBlank()) " • " + t.msg else "")
                     Pipeline.PS.FAIL -> "falhou: " + t.msg.ifBlank { "erro" }
-                    Pipeline.PS.SKIP -> "repetido (não enviado) • " + t.msg
+                    Pipeline.PS.SKIP -> (if (t.msg.startsWith("qualidade")) "qualidade baixa (não enviado) • " else "repetido (não enviado) • ") + t.msg
                     Pipeline.PS.ANALYZE, Pipeline.PS.ANALYZING -> "em análise: " + t.msg.ifBlank { "tentando de outro jeito" }
                     Pipeline.PS.CANCEL -> "cancelado" + (if (t.msg.isNotBlank() && t.msg != "cancelado") " • " + t.msg else "")
                 }, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall,
@@ -585,7 +585,7 @@ fun PipeRow(t: Pipeline.PItem) {
                 }
             }
             if (t.st == Pipeline.PS.FAIL || t.st == Pipeline.PS.ANALYZE) TextButton({ Pipeline.retry(t.id) }) { Text("Reenviar") }
-            if (t.st == Pipeline.PS.SKIP) TextButton({ Pipeline.forceSend(t.id) }) { Text("Baixar mesmo assim") }
+            if (t.st == Pipeline.PS.SKIP) TextButton({ Pipeline.forceSend(t.id) }) { Text("Enviar mesmo assim") }
             if (t.st == Pipeline.PS.CANCEL) TextButton({ Pipeline.retry(t.id) }) { Text("Reenviar") }
             if (t.st in setOf(Pipeline.PS.WAIT, Pipeline.PS.READY, Pipeline.PS.RESOLVING, Pipeline.PS.DOWN, Pipeline.PS.UP, Pipeline.PS.ANALYZE, Pipeline.PS.ANALYZING))
                 TextButton({ Pipeline.cancel(t.id) }) { Text("Cancelar") }
