@@ -25,7 +25,7 @@ object VideoQuality {
     // ---------------- repetidos pela duração ----------------
     // Antes: só mesmo site + mesma duração já contava como repetido. Em site onde muitos vídeos têm a mesma duração
     // (reels de 15 s, cortes de 30 s…) vídeos DIFERENTES eram pulados depois de baixar e "sumiam" da fila.
-    // Agora precisa bater também o tamanho do arquivo (±1,5 %) e a resolução — ou o mesmo título.
+    // Agora precisa bater também o tamanho do arquivo (±1,5 %) e a resolução.
     private var file: File? = null
     private data class Rec(val host: String, val dur: Long, val title: String, val size: Long = -1, val w: Int = 0, val h: Int = 0)
     private val recs = ArrayList<Rec>()
@@ -46,8 +46,9 @@ object VideoQuality {
         return synchronized(recs) {
             recs.lastOrNull { r ->
                 r.host == host && kotlin.math.abs(r.dur - durMs) <= 200 && (
-                    (r.size > 0 && size > 0 && kotlin.math.abs(r.size - size) <= maxOf(r.size, size) * 0.015 && (r.w == 0 || w == 0 || (r.w == w && r.h == h)))
-                        || mesmoTitulo(r.title, title))
+                    // Só o MESMO arquivo: tamanho (±1,5 %) e resolução iguais. O título não conta (em muitos sites todos os vídeos
+                    // têm o mesmo título genérico, e vídeos diferentes eram pulados como repetidos).
+                    r.size > 0 && size > 0 && kotlin.math.abs(r.size - size) <= maxOf(r.size, size) * 0.015 && r.w > 0 && w > 0 && r.w == w && r.h == h)
             }?.title?.ifBlank { "vídeo já enviado" }
         }
     }
