@@ -123,6 +123,13 @@ object Jobs {
             }
             try {
                 for (u in urls) {
+                    // Post do X/Twitter: vídeo direto pelo endpoint público de incorporação, sem login
+                    if (Twitter.ehPost(u)) {
+                        crawl.value = crawl.value.copy(current = u)
+                        val vs = try { Twitter.videos(u) } catch (e: CancellationException) { throw e } catch (_: Exception) { emptyList() }
+                        if (vs.isNotEmpty()) { vs.forEach { accept(it) }; pagesBefore++; flush(); continue }
+                        // não veio (privado/sensível): segue o caminho normal abaixo
+                    }
                     if (Mega.looksLikeMega(u) || Mega.isMegaLink(u)) {
                         crawl.value = crawl.value.copy(current = u)
                         try {
