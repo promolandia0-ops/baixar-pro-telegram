@@ -72,7 +72,8 @@ object Net {
     // HTTP/1.1 nos downloads: no HTTP/2 o OkHttp recebe e guarda na memória até 16 MB por download, mesmo que o app
     // ainda não tenha lido (com vários downloads, OutOfMemoryError na thread "OkHttp TaskRunner"). No HTTP/1.1 a rede
     // espera o app ler.
-    val http: OkHttpClient = newClient(30, 90, 90, 0, 96, 24, 32).newBuilder().protocols(listOf(okhttp3.Protocol.HTTP_1_1)).build()
+    // até 4 vídeos x 16 conexões ao mesmo tempo (download em partes, como o 1DM)
+    val http: OkHttpClient = newClient(30, 90, 90, 0, 256, 64, 96).newBuilder().protocols(listOf(okhttp3.Protocol.HTTP_1_1)).build()
     /** Varredura e busca do site: timeouts curtos, muita paralelismo, HTTP/2 quando o site oferece. */
     val fast: OkHttpClient = newClient(5, 8, 8, 12, 128, 32, 64)
     /** Cliente com timeout longo para o servidor (Render pode demorar para acordar / yt-dlp). */

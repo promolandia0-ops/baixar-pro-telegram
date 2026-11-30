@@ -79,7 +79,8 @@ object Downloader {
         val ref = picked?.ifBlank { null } ?: f.ref ?: f.page
         if (f.kind == Kind.MEGA) return Mega.download(f, dir, progress)
         val raw = if (Bunkr.applies(f)) bunkr(f, dir, progress) else when (f.kind) {
-            Kind.DIRECT -> try { retry { if (fast) directFast(f.url, ref, dir, f.title, progress) else direct(f.url, ref, dir, f.title, progress) } } catch (e: Exception) {
+            // sempre o modo rápido (várias conexões); ele mesmo cai para 1 conexão quando o site não aceita partes
+            Kind.DIRECT -> try { retry { directFast(f.url, ref, dir, f.title, progress) } } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 if (f.page != f.url) viaServer(f.page, dir, server, progress) else throw e
             }
@@ -255,8 +256,9 @@ object Downloader {
     }
 
     /**
-     * Arquivo grande com suporte a Range: baixa em 4 conexões ao mesmo tempo (partes gravadas no lugar certo).
-     * Sem Range ou arquivo pequeno: download normal.
+     * Como o 1DM: com suporte a Range, até 16 conexões ao mesmo tempo no mesmo arquivo, em pedaços de 4 MB que cada
+     * conexão vai pegando de uma fila (a mais rápida pega mais), gravados direto na posição certa.
+     * Sem Range ou arquivo pequeno (< 4 MB): download normal.
      */
     suspend fun directFast(url: String, referer: String?, dir: File, title: String, progress: (Long, Long) -> Unit): File {
         val probeReq = req(url, referer).newBuilder().header("Range", "bytes=0-0").build()
@@ -267,43 +269,50 @@ object Downloader {
                 if (r.code == 206 && total > 0 && !(ct?.contains("text/html", true) ?: false)) total to ct else null
             }
         } catch (e: Exception) { if (e is kotlinx.coroutines.CancellationException) throw e; null }
-        if (info == null || info.first < 24L * 1024 * 1024) return direct(url, referer, dir, title, progress)
+        if (info == null || info.first < 4L * 1024 * 1024) return direct(url, referer, dir, title, progress)
         val (total, ct) = info
         val out = File(dir, safe(title) + "_" + System.nanoTime() + "." + extOf(url, ct))
-        val parts = 4
-        val chunk = (total + parts - 1) / parts
+        val pedaco = 4L * 1024 * 1024
+        val n = (total + pedaco - 1) / pedaco
+        val prox = java.util.concurrent.atomic.AtomicLong(0)
         val got = java.util.concurrent.atomic.AtomicLong(0)
-        var last = 0L
+        val last = java.util.concurrent.atomic.AtomicLong(0)
         try {
-            java.io.RandomAccessFile(out, "rw").use { it.setLength(total) }
-            coroutineScope {
-                (0 until parts).map { i ->
-                    async(Dispatchers.IO) {
-                        val from = i * chunk; val to = minOf(total - 1, from + chunk - 1)
-                        var pos = from
-                        retry {
-                            if (pos > to) return@retry
-                            val rq = req(url, referer).newBuilder().header("Range", "bytes=$pos-$to").build()
-                            Net.http.newCall(rq).await().use { r ->
-                                if (r.code != 206) throw DlException("Servidor recusou download em partes (HTTP ${r.code})")
-                                val ins = r.body?.byteStream() ?: throw DlException("Resposta vazia")
-                                java.io.RandomAccessFile(out, "rw").use { raf ->
-                                    raf.seek(pos)
-                                    val buf = ByteArray(256 * 1024)
-                                    while (pos <= to) {
-                                        coroutineContext.ensureActive()
-                                        val n = ins.read(buf, 0, minOf(buf.size.toLong(), to - pos + 1).toInt()); if (n < 0) break
-                                        raf.write(buf, 0, n); pos += n
-                                        val g = got.addAndGet(n.toLong())
-                                        val now = System.currentTimeMillis()
-                                        if (now - last > 300) { last = now; progress(g, total) }
+            java.io.RandomAccessFile(out, "rw").use { raf ->
+                raf.setLength(total)
+                val ch = raf.channel
+                coroutineScope {
+                    (0 until minOf(16L, n).toInt()).map {
+                        async(Dispatchers.IO) {
+                            while (true) {
+                                val k = prox.getAndIncrement(); if (k >= n) break
+                                val from = k * pedaco; val to = minOf(total, from + pedaco) - 1
+                                var pos = from
+                                retry(6) {
+                                    if (pos > to) return@retry
+                                    val rq = req(url, referer).newBuilder().header("Range", "bytes=$pos-$to").header("Accept-Encoding", "identity").build()
+                                    Net.http.newCall(rq).await().use { r ->
+                                        if (r.code != 206) throw DlException("Servidor recusou download em partes (HTTP ${r.code})")
+                                        val ins = r.body?.byteStream() ?: throw DlException("Resposta vazia")
+                                        val buf = ByteArray(256 * 1024)
+                                        while (pos <= to) {
+                                            coroutineContext.ensureActive()
+                                            val q = ins.read(buf, 0, minOf(buf.size.toLong(), to - pos + 1).toInt()); if (q < 0) break
+                                            val bb = java.nio.ByteBuffer.wrap(buf, 0, q); var w = pos
+                                            while (bb.hasRemaining()) w += ch.write(bb, w)
+                                            pos += q
+                                            val g = got.addAndGet(q.toLong())
+                                            val now = System.currentTimeMillis()
+                                            val l = last.get()
+                                            if (now - l > 300 && last.compareAndSet(l, now)) progress(g, total)
+                                        }
+                                        if (pos <= to) throw DlException("Download incompleto")
                                     }
                                 }
-                                if (pos <= to) throw DlException("Download incompleto")
                             }
                         }
-                    }
-                }.forEach { it.await() }
+                    }.forEach { it.await() }
+                }
             }
         } catch (e: Throwable) {
             out.delete()
@@ -350,7 +359,10 @@ object Downloader {
                 val title = j.optString("title", "video")
                 Trail.here("servidor yt-dlp", "reconheceu (${j.optString("extractor").ifBlank { "?" }}) • entrega: ${j.optString("method")} • origem enviada ${Trail.host(RefererHints.get(pageUrl) ?: pageUrl)}")
                 return when (j.optString("method")) {
-                    "redirect" -> direct(j.getString("url"), pageUrl, dir, title, progress)
+                    "redirect" -> j.getString("url").let { u ->
+                        if (u.contains(".m3u8", true)) hls(u, pageUrl, dir, title, progress)
+                        else directFast(u, pageUrl, dir, title, progress)   // link que o servidor achou: baixa no celular com várias conexões
+                    }
                     "proxy" -> {
                         val pb = session(JSONObject().put("page_url", pageUrl), pageUrl).toString().toRequestBody(json)
                         Net.slow.newCall(Request.Builder().url("$base/api/proxy").post(pb).build()).await().use { p ->
@@ -408,7 +420,7 @@ object Downloader {
     }
 
     /** HLS: maior qualidade, segmentos em paralelo (ordem preservada), AES-128 e EXT-X-MAP. Sem recodificar. */
-    suspend fun hls(url: String, referer: String?, dir: File, title: String, progress: (Long, Long) -> Unit, parallel: Int = 8, maxHeight: Int = 0, headers: Map<String, String> = emptyMap()): File {
+    suspend fun hls(url: String, referer: String?, dir: File, title: String, progress: (Long, Long) -> Unit, parallel: Int = 16, maxHeight: Int = 0, headers: Map<String, String> = emptyMap()): File {
         var plUrl = url; var pl = text(plUrl, referer, headers)
         // link de uma qualidade só (o player começou em 360p): procura a lista principal e baixa a maior
         if (maxHeight == 0 && headers.isEmpty() && !pl.contains("#EXT-X-STREAM-INF")) try {
