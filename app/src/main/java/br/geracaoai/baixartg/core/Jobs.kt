@@ -128,7 +128,9 @@ object Jobs {
                         crawl.value = crawl.value.copy(current = u)
                         val vs = try { Twitter.videos(u) } catch (e: CancellationException) { throw e } catch (_: Exception) { emptyList() }
                         if (vs.isNotEmpty()) { vs.forEach { accept(it) }; pagesBefore++; flush(); continue }
-                        // não veio (privado/sensível): segue o caminho normal abaixo
+                        // nenhuma fonte entregou: diz por quê e NÃO cai no x.com (pede login e só dá erro)
+                        errors += Twitter.ultimoMotivo.ifBlank { "X: não consegui o vídeo deste post (privado ou apagado?)" }
+                        pagesBefore++; flush(); continue
                     }
                     if (Mega.looksLikeMega(u) || Mega.isMegaLink(u)) {
                         crawl.value = crawl.value.copy(current = u)

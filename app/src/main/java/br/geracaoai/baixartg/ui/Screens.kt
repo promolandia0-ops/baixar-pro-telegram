@@ -227,6 +227,24 @@ fun HomeTab(text: MutableState<String>, goQueue: () -> Unit) {
     val links = remember(text.value) { Jobs.parseLinks(text.value.replace(Regex("""magnet:\?[^\s"'<>]+""", RegexOption.IGNORE_CASE), " ")) }
     val ctxHome = androidx.compose.ui.platform.LocalContext.current
     LazyColumn(Modifier.fillMaxSize(), contentPadding = listPad, verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        // Atalho só para o X/Twitter: cola o link do post e baixa o vídeo direto (sem login)
+        item {
+            var xLink by rememberSaveable { mutableStateOf("") }
+            val ehX = br.geracaoai.baixartg.core.Twitter.ehPost(xLink.trim())
+            OutlinedCard(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Vídeos do X (Twitter)", style = MaterialTheme.typography.titleSmall)
+                    OutlinedTextField(xLink, { xLink = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("Link do post do X") },
+                        placeholder = { Text("https://x.com/usuario/status/…") })
+                    if (xLink.isNotBlank() && !ehX) Text("Cole o link de um post (tem /status/ no endereço).", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    Button({ Jobs.startScan(listOf(xLink.trim()), Jobs.Mode.LINKS, true); xLink = ""; goQueue() }, Modifier.fillMaxWidth(), enabled = ehX && !busy) {
+                        Icon(Icons.Rounded.Download, null); Spacer(Modifier.width(8.dp)); Text("Baixar do X")
+                    }
+                    Text("Sem login: pega o vídeo do post na maior qualidade (inclusive post marcado como sensível) e manda pro Telegram.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
         if (magnets.isNotEmpty()) item {
             BigButton(if (magnets.size > 1) "Baixar ${magnets.size} torrents (magnet)" else "Baixar torrent (magnet)", Icons.Rounded.Download, true) {
                 magnets.forEach { br.geracaoai.baixartg.core.Magnet.adicionar(ctxHome, it) }

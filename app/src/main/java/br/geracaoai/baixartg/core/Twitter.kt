@@ -50,39 +50,86 @@ object Twitter {
         return if (frac.isEmpty()) ip else "$ip.$frac"
     }
 
-    /** Vídeos do post (maior qualidade de cada um). Vazio = não deu (post privado/sensível/sem vídeo). */
+    /** Por onde veio (ou por que não veio) — vai para o diagnóstico. */
+    @Volatile var ultimoMotivo: String = ""
+
+    /**
+     * Vídeos do post (maior qualidade de cada um), tentando 3 fontes públicas em ordem:
+     *  1) incorporação oficial do X (cdn.syndication.twimg.com) — não entrega post marcado como sensível;
+     *  2) api.fxtwitter.com (FxTwitter, o mesmo tipo de serviço que o ssstwitter usa) — entrega post sensível;
+     *  3) api.vxtwitter.com (vxTwitter), reserva.
+     * Vazio = nenhuma entregou (post privado/apagado).
+     */
     fun videos(url: String): List<Found> {
         val id = idDe(url) ?: return emptyList()
-        val api = "https://cdn.syndication.twimg.com/tweet-result?id=$id&lang=pt&token=${token(id)}"
-        val txt = Net.http.newCall(Request.Builder().url(api).header("Accept", "application/json").build()).execute().use { r ->
-            if (!r.isSuccessful) return emptyList(); r.body?.string() ?: return emptyList()
+        val motivos = ArrayList<String>()
+        for ((nome, fonte) in listOf<Pair<String, (String) -> List<Found>>>("incorporação do X" to ::viaIncorporacao, "FxTwitter" to ::viaFx, "vxTwitter" to ::viaVx)) {
+            val r = try { fonte(id) } catch (e: Exception) { motivos += "$nome: ${e.message ?: e.javaClass.simpleName}"; continue }
+            if (r.isNotEmpty()) { ultimoMotivo = "X: vídeo via $nome"; return r }
+            motivos += "$nome: sem vídeo"
         }
-        val j = runCatching { JSONObject(txt) }.getOrNull() ?: return emptyList()
+        ultimoMotivo = "X: nenhuma fonte entregou (" + motivos.joinToString("; ") + ")"
+        return emptyList()
+    }
+
+    private fun json(api: String): JSONObject? = Net.http.newCall(Request.Builder().url(api).header("Accept", "application/json").build()).execute().use { r ->
+        if (!r.isSuccessful) throw java.io.IOException("HTTP ${r.code}")
+        runCatching { JSONObject(r.body?.string() ?: "") }.getOrNull()
+    }
+
+    private fun titulo(nome: String, texto: String, id: String) =
+        listOf(if (nome.isNotBlank()) "@$nome" else "", texto.replace(Regex("""https?://t\.co/\S+"""), "").trim().take(120)).filter { it.isNotBlank() }.joinToString(" — ").ifBlank { "Vídeo do X $id" }
+
+    private fun achado(u: String, id: String, t: String, n: Int, de: Int, texto: String): Found {
+        val h = Regex("""/(\d+)x(\d+)/""").find(u)?.groupValues?.let { minOf(it[1].toInt(), it[2].toInt()).takeIf { x -> x > 0 } } ?: 0
+        return Found(u, "https://x.com/i/status/$id", if (de > 1) "$t ($n)" else t, Kind.DIRECT, ref = "https://x.com/", extra = texto, quality = h)
+    }
+
+    private fun viaIncorporacao(id: String): List<Found> {
+        val j = json("https://cdn.syndication.twimg.com/tweet-result?id=$id&lang=pt&token=${token(id)}") ?: return emptyList()
         val out = ArrayList<Found>()
         fun ler(t: JSONObject) {
-            val nome = t.optJSONObject("user")?.optString("screen_name").orEmpty()
-            val texto = t.optString("text").replace(Regex("""https?://t\.co/\S+"""), "").trim().take(120)
-            val titulo = listOf(if (nome.isNotBlank()) "@$nome" else "", texto).filter { it.isNotBlank() }.joinToString(" — ").ifBlank { "Vídeo do X $id" }
+            val texto = t.optString("text")
+            val tt = titulo(t.optJSONObject("user")?.optString("screen_name").orEmpty(), texto, id)
             val mds = t.optJSONArray("mediaDetails") ?: return
+            val urls = ArrayList<String>()
             for (i in 0 until mds.length()) {
                 val m = mds.optJSONObject(i) ?: continue
                 if (m.optString("type") !in setOf("video", "animated_gif")) continue
                 val vs = m.optJSONObject("video_info")?.optJSONArray("variants") ?: continue
                 var melhor: String? = null; var br = -1
-                for (k in 0 until vs.length()) {
-                    val v = vs.optJSONObject(k) ?: continue
-                    if (!v.optString("content_type").contains("mp4")) continue
-                    val b = v.optInt("bitrate", 0)
-                    if (b > br) { br = b; melhor = v.optString("url") }
-                }
-                val h = Regex("""/(\d+)x(\d+)/""").find(melhor ?: "")?.groupValues?.let { minOf(it[1].toInt(), it[2].toInt()).takeIf { x -> x > 0 } } ?: 0
-                melhor?.takeIf { it.startsWith("http") }?.let {
-                    out += Found(it, "https://x.com/i/status/$id", if (mds.length() > 1) "$titulo (${out.size + 1})" else titulo, Kind.DIRECT, ref = "https://x.com/", extra = texto, quality = h)
-                }
+                for (k in 0 until vs.length()) { val v = vs.optJSONObject(k) ?: continue; if (!v.optString("content_type").contains("mp4")) continue; val b = v.optInt("bitrate", 0); if (b > br) { br = b; melhor = v.optString("url") } }
+                melhor?.takeIf { it.startsWith("http") }?.let { urls += it }
             }
+            urls.forEachIndexed { i, u -> out += achado(u, id, tt, i + 1, urls.size, texto) }
         }
         ler(j)
-        j.optJSONObject("quoted_tweet")?.let { if (out.isEmpty()) ler(it) }
+        if (out.isEmpty()) j.optJSONObject("quoted_tweet")?.let { ler(it) }
         return out
+    }
+
+    private fun viaFx(id: String): List<Found> {
+        val t = json("https://api.fxtwitter.com/status/$id")?.optJSONObject("tweet") ?: return emptyList()
+        val texto = t.optString("text")
+        val tt = titulo(t.optJSONObject("author")?.optString("screen_name").orEmpty(), texto, id)
+        val vids = t.optJSONObject("media")?.optJSONArray("videos") ?: return emptyList()
+        val urls = ArrayList<String>()
+        for (i in 0 until vids.length()) {
+            val v = vids.optJSONObject(i) ?: continue
+            var melhor = v.optString("url"); var br = -1
+            v.optJSONArray("variants")?.let { vs -> for (k in 0 until vs.length()) { val x = vs.optJSONObject(k) ?: continue; if (!x.optString("content_type").contains("mp4")) continue; val b = x.optInt("bitrate", 0); if (b > br) { br = b; melhor = x.optString("url") } } }
+            if (melhor.startsWith("http")) urls += melhor
+        }
+        return urls.mapIndexed { i, u -> achado(u, id, tt, i + 1, urls.size, texto) }
+    }
+
+    private fun viaVx(id: String): List<Found> {
+        val j = json("https://api.vxtwitter.com/Twitter/status/$id") ?: return emptyList()
+        val texto = j.optString("text")
+        val tt = titulo(j.optString("user_screen_name"), texto, id)
+        val urls = ArrayList<String>()
+        j.optJSONArray("media_extended")?.let { m -> for (i in 0 until m.length()) { val x = m.optJSONObject(i) ?: continue; if (x.optString("type") in setOf("video", "gif")) x.optString("url").takeIf { it.startsWith("http") }?.let { urls += it } } }
+        if (urls.isEmpty()) j.optJSONArray("mediaURLs")?.let { m -> for (i in 0 until m.length()) m.optString(i).takeIf { it.contains(".mp4") }?.let { urls += it } }
+        return urls.mapIndexed { i, u -> achado(u, id, tt, i + 1, urls.size, texto) }
     }
 }
