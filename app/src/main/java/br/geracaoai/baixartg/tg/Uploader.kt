@@ -18,18 +18,24 @@ object Uploader {
         val me = Td.send(TdApi.GetMe()); saved = Td.send(TdApi.CreatePrivateChat(me.id, false)).id; return saved
     }
 
-    private class Info(val dur: Int, val w: Int, val h: Int, val thumb: File?)
-    private fun probe(f: File): Info = try {
-        val r = MediaMetadataRetriever(); r.setDataSource(f.absolutePath)
-        val dur = ((r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0) / 1000).toInt()
-        var w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
-        var h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
-        val rot = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
-        if (rot == 90 || rot == 270) { val t = w; w = h; h = t }
-        val bmp = r.getScaledFrameAtTime(1_000_000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 320, 320)
-        val thumb = bmp?.let { b -> File(f.parentFile, f.name + ".jpg").also { t -> FileOutputStream(t).use { b.compress(Bitmap.CompressFormat.JPEG, 80, it) } } }
-        r.release(); Info(dur, w, h, thumb)
-    } catch (_: Throwable) { Info(0, 0, 0, null) }
+    private class Info(val dur: Int, val w: Int, val h: Int, val thumb: File?, val tw: Int = 0, val th: Int = 0)
+    private fun probe(f: File): Info {
+        val r = MediaMetadataRetriever()
+        return try {
+            r.setDataSource(f.absolutePath)
+            val dur = ((r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0) / 1000).toInt()
+            var w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            var h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+            val rot = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            if (rot == 90 || rot == 270) { val t = w; w = h; h = t }
+            // a miniatura mantém a proporção (ex.: 320x180): manda o tamanho real dela, não 320x320 fixo
+            val bmp = try { r.getScaledFrameAtTime(1_000_000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 320, 320) } catch (_: Throwable) { null }
+            val tw = bmp?.width ?: 0; val th = bmp?.height ?: 0
+            val thumb = bmp?.let { b -> try { File(f.parentFile, f.name + ".jpg").also { t -> FileOutputStream(t).use { b.compress(Bitmap.CompressFormat.JPEG, 80, it) } } } catch (_: Throwable) { null } finally { b.recycle() } }
+            Info(dur, w, h, thumb, tw, th)
+        } catch (_: Throwable) { Info(0, 0, 0, null) }
+        finally { try { r.release() } catch (_: Throwable) {} }
+    }
 
     /** Envia para Mensagens Salvas. Foto = foto, vídeo = vídeo. Nunca figurinha/arquivo para mídia. */
     suspend fun upload(file: File, caption: String, asVideo: Boolean = true, onProgress: (Float) -> Unit): TdApi.Message {
@@ -63,7 +69,7 @@ object Uploader {
         }
         val info = if (kind == Kind.VIDEO) withContext(Dispatchers.IO) { probe(file) } else Info(0, 0, 0, null)
         val cap = TdApi.FormattedText(if (br.geracaoai.baixartg.Prefs.sendCaption) caption.take(1000) else "", emptyArray())
-        val thumb = info.thumb?.let { t -> TdApi.InputThumbnail().apply { thumbnail = TdApi.InputFileLocal(t.absolutePath); width = 320; height = 320 } }
+        val thumb = info.thumb?.let { t -> TdApi.InputThumbnail().apply { thumbnail = TdApi.InputFileLocal(t.absolutePath); width = info.tw.takeIf { it > 0 } ?: 320; height = info.th.takeIf { it > 0 } ?: 320 } }
         val content: TdApi.InputMessageContent = when (kind) {
             Kind.VIDEO -> TdApi.InputMessageVideo().apply {
                 video = TdApi.InputVideo().apply {
