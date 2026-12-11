@@ -19,7 +19,25 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlin.coroutines.coroutineContext
 
-class DlException(msg: String) : IOException(msg)
+/**
+ * Erro de download com o motivo em português. [code] = HTTP que causou (0 = não HTTP).
+ * [permanent] = não adianta tentar de novo (DRM, maior que o limite do Telegram).
+ * [expired] = o link parou de valer (401/403/404/410, página no lugar do vídeo): precisa reabrir a página e pegar link novo.
+ */
+open class DlException(msg: String, val code: Int = 0, val permanent: Boolean = false, val expired: Boolean = false) : IOException(msg) {
+    companion object {
+        /** Códigos que indicam link vencido/assinatura inválida ou origem recusada. */
+        fun isExpiredCode(c: Int) = c == 401 || c == 403 || c == 404 || c == 410 || c == 498
+        fun http(c: Int, onde: String) = DlException(
+            when (c) {
+                401, 403 -> "O site recusou o $onde (HTTP $c: link expirado ou sem permissão)"
+                404, 410 -> "O $onde não existe mais (HTTP $c: link expirado)"
+                429 -> "O site pediu para ir mais devagar (HTTP 429) no $onde"
+                in 500..599 -> "O servidor do vídeo deu erro (HTTP $c) no $onde"
+                else -> "HTTP $c no $onde"
+            }, code = c, expired = isExpiredCode(c))
+    }
+}
 
 /** Baixa vídeos para o celular. progress(baixado, total ou -1). */
 object Downloader {
@@ -74,15 +92,20 @@ object Downloader {
         return null
     }
 
-    suspend fun download(f: Found, dir: File, server: String, maxHeight: Int = 0, fast: Boolean = false, progress: (Long, Long) -> Unit): File {
+    /** [serverFallback] = false quando quem chama já tem a etapa do servidor yt-dlp (a fila): não pergunta duas vezes ao servidor. */
+    suspend fun download(f: Found, dir: File, server: String, maxHeight: Int = 0, fast: Boolean = false, serverFallback: Boolean = true, progress: (Long, Long) -> Unit): File {
         val picked = try { pickReferer(f) } catch (e: Exception) { if (e is kotlinx.coroutines.CancellationException) throw e; null }
         val ref = picked?.ifBlank { null } ?: f.ref ?: f.page
         if (f.kind == Kind.MEGA) return Mega.download(f, dir, progress)
+        // DASH (.mpd: vídeo e áudio separados): baixa as duas faixas na maior qualidade e junta (antes ia para o leitor de HLS e falhava "Playlist vazia")
+        if ((f.kind == Kind.DIRECT || f.kind == Kind.HLS) && Extract.isDash(f.url)) {
+            return MseDownloader.downloadDash(CapturedReq(f.url), ref, dir, f.title, maxHeight, progress = progress)
+        }
         val raw = if (Bunkr.applies(f)) bunkr(f, dir, progress) else when (f.kind) {
             // sempre o modo rápido (várias conexões); ele mesmo cai para 1 conexão quando o site não aceita partes
             Kind.DIRECT -> try { retry { directFast(f.url, ref, dir, f.title, progress) } } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
-                if (f.page != f.url) viaServer(f.page, dir, server, progress) else throw e
+                if (serverFallback && f.page != f.url && !(e is DlException && e.permanent)) serverOr(e) { viaServer(f.page, dir, server, progress) } else throw e
             }
             Kind.PHOTO -> try { retry { photo(f.url, ref, dir, f.title, progress, pageUrl = f.page) } } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
@@ -92,7 +115,7 @@ object Downloader {
             // stream falhou: tenta a página pelo servidor yt-dlp (antes o item falhava direto)
             Kind.HLS -> try { hls(f.url, ref, dir, f.title, progress, maxHeight = maxHeight) } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
-                if (f.page.isNotBlank() && f.page != f.url && !Extract.isVideoUrl(f.page)) viaServer(f.page, dir, server, progress) else throw e
+                if (serverFallback && f.page.isNotBlank() && f.page != f.url && !Extract.isVideoUrl(f.page) && !(e is DlException && e.permanent)) serverOr(e) { viaServer(f.page, dir, server, progress) } else throw e
             }
             Kind.SERVER -> viaServer(f.url, dir, server, progress)
             Kind.MEGA -> Mega.download(f, dir, progress)
@@ -120,6 +143,13 @@ object Downloader {
             throw DlException("O arquivo não é um vídeo (veio ${if (k == "image") "uma imagem (capa)" else "uma página"}).")
         }
         return raw
+    }
+
+    /** Tenta o servidor; se ele também falhar, o erro mostrado é o do link (o motivo real), com o do servidor junto. */
+    private suspend fun serverOr(first: Exception, f: suspend () -> File): File = try { f() } catch (e2: Exception) {
+        if (e2 is kotlinx.coroutines.CancellationException) throw e2
+        val m1 = first.message ?: first.javaClass.simpleName
+        throw DlException("$m1 • servidor yt-dlp: ${e2.message?.take(80) ?: "falhou"}", code = (first as? DlException)?.code ?: 0, expired = (first as? DlException)?.expired ?: false)
     }
 
     /** Arquivo vindo de HLS precisa ser remuxado (.ts/fMP4 -> MP4) sem recodificar. Áudio separado fica em "<arquivo>.audio". */
@@ -244,15 +274,82 @@ object Downloader {
         }
     }
 
+    /** Origens a tentar quando o servidor recusa (401/403): a informada, o endereço do site dela, a do próprio servidor. */
+    internal fun refererCandidates(url: String, referer: String?): List<String?> =
+        listOf(referer, referer?.let { Net.originOf(it) }, Net.originOf(url)).filter { !it.isNullOrBlank() }.distinct().ifEmpty { listOf(null) }
+
+    /**
+     * Arquivo inteiro numa conexão. Se o servidor recusar (401/403) tenta outras origens; se a conexão cair no meio,
+     * continua de onde parou (Range bytes=N-) em vez de começar do zero. Content-Type errado (text/html num MP4)
+     * não derruba: quem decide é o começo do arquivo.
+     */
     suspend fun direct(url: String, referer: String?, dir: File, title: String, progress: (Long, Long) -> Unit): File {
-        Net.http.newCall(req(url, referer)).await().use { r ->
-            Trail.here("arquivo direto", "HTTP ${r.code} • ${r.header("Content-Type") ?: "?"} • ${Trail.host(url)} • origem ${Trail.host(referer).ifBlank { "nenhuma" }}")
-            if (!r.isSuccessful) throw DlException("HTTP ${r.code} ao baixar")
+        var lastErr: DlException? = null
+        for (ref in refererCandidates(url, referer)) {
+            val r = Net.http.newCall(req(url, ref)).await()
+            Trail.here("arquivo direto", "HTTP ${r.code} • ${r.header("Content-Type") ?: "?"} • ${Trail.host(url)} • origem ${Trail.host(ref).ifBlank { "nenhuma" }}")
+            if (!r.isSuccessful) {
+                r.close()
+                lastErr = DlException.http(r.code, "vídeo")
+                if (r.code == 401 || r.code == 403) continue   // outra origem pode abrir
+                throw lastErr
+            }
             val ct = r.header("Content-Type")
-            if (ct != null && ct.contains("text/html", true)) throw DlException("O link devolveu uma página, não um vídeo")
+            val head = try { r.peekBody(64).bytes() } catch (_: Exception) { ByteArray(0) }
+            val kind = if (head.isEmpty()) "unknown" else Extract.sniffMagic(head)
+            if (kind == "html" || (kind != "video" && ct != null && ct.contains("text/html", true))) {
+                r.close()
+                throw DlException("O link devolveu uma página, não um vídeo (link expirado ou bloqueado)", expired = true)
+            }
+            try { checkSize(r.body?.contentLength() ?: -1L) } catch (e: DlException) { r.close(); throw e }
             val out = File(dir, safe(title) + "_" + System.nanoTime() + "." + extOf(url, ct))
-            save(r, out, progress); return out
+            saveResumable(r, out, url, ref, progress)
+            return out
         }
+        throw lastErr ?: DlException("Falha ao baixar")
+    }
+
+    /** Grava a resposta; se cair no meio e o servidor aceitar Range, pede só o que falta (até 6 vezes). */
+    private suspend fun saveResumable(first: Response, out: File, url: String, ref: String?, progress: (Long, Long) -> Unit) {
+        val total = first.body?.contentLength()?.takeIf { it > 0 && first.header("Content-Encoding").isNullOrBlank() } ?: -1L
+        var got = 0L
+        var resp: Response? = first
+        var resumes = 0
+        try {
+            val os = out.outputStream()
+            try {
+                var lastMsg = ""
+                while (true) {
+                    val r = resp
+                    if (r == null) {
+                        // caiu no meio: pede só o que falta
+                        if (++resumes > 6) throw DlException("Download incompleto: $lastMsg")
+                        kotlinx.coroutines.delay(800L * resumes)
+                        val rq = req(url, ref).newBuilder().header("Range", "bytes=$got-").header("Accept-Encoding", "identity").build()
+                        val nr = try { Net.http.newCall(rq).await() } catch (e2: IOException) { lastMsg = e2.message ?: "sem conexão"; null } ?: continue
+                        if (nr.code != 206 || MseDownloader.parseContentRange(nr.header("Content-Range"))?.start != got) {
+                            nr.close(); throw DlException("Download incompleto e o servidor não deixa continuar de onde parou (HTTP ${nr.code})")
+                        }
+                        Trail.here("arquivo direto", "conexão caiu em ${got / 1024} KB; continuando de onde parou ($resumes/6)")
+                        resp = nr; continue
+                    }
+                    try {
+                        r.use { rr -> got = copy(rr.body?.byteStream() ?: throw DlException("Resposta vazia"), os, got, total, progress) { got = it } }
+                        resp = null
+                        if (total <= 0 || got >= total) break
+                        lastMsg = "conexão fechou antes do fim (${got / 1024} de ${total / 1024} KB)"
+                    } catch (e: IOException) {
+                        resp = null
+                        coroutineContext.ensureActive()
+                        if (e is DlException) throw e
+                        if (total <= 0 || got <= 0) throw DlException("Download incompleto: ${e.message ?: "conexão caiu"}")
+                        lastMsg = e.message ?: "conexão caiu"
+                    }
+                }
+            } finally { os.close() }
+        } catch (e: Throwable) { resp?.close(); out.delete(); throw e }
+        if (got == 0L) { out.delete(); throw DlException("Arquivo vazio") }
+        if (total > 0 && got < total) { out.delete(); throw DlException("Download incompleto") }
     }
 
     /**
@@ -269,6 +366,7 @@ object Downloader {
                 if (r.code == 206 && total > 0 && !(ct?.contains("text/html", true) ?: false)) total to ct else null
             }
         } catch (e: Exception) { if (e is kotlinx.coroutines.CancellationException) throw e; null }
+        if (info != null) checkSize(info.first)
         if (info == null || info.first < 4L * 1024 * 1024) return direct(url, referer, dir, title, progress)
         val (total, ct) = info
         val out = File(dir, safe(title) + "_" + System.nanoTime() + "." + extOf(url, ct))
@@ -292,7 +390,10 @@ object Downloader {
                                     if (pos > to) return@retry
                                     val rq = req(url, referer).newBuilder().header("Range", "bytes=$pos-$to").header("Accept-Encoding", "identity").build()
                                     Net.http.newCall(rq).await().use { r ->
+                                        // 200 = servidor ignorou o Range e mandaria o arquivo inteiro: não serve para partes
                                         if (r.code != 206) throw DlException("Servidor recusou download em partes (HTTP ${r.code})")
+                                        val cr = MseDownloader.parseContentRange(r.header("Content-Range"))
+                                        if (cr != null && cr.start != pos) throw DlException("Servidor devolveu a parte errada (pedi $pos, veio ${cr.start})")
                                         val ins = r.body?.byteStream() ?: throw DlException("Resposta vazia")
                                         val buf = ByteArray(256 * 1024)
                                         while (pos <= to) {
@@ -317,10 +418,21 @@ object Downloader {
         } catch (e: Throwable) {
             out.delete()
             if (e is kotlinx.coroutines.CancellationException) throw e
+            Trail.here("arquivo direto", "download em partes falhou (${e.message?.take(80)}); baixando numa conexão só")
             return direct(url, referer, dir, title, progress)   // qualquer problema com partes: modo normal
         }
         progress(total, total)
         return out
+    }
+
+    /**
+     * Limite de tamanho do envio (Telegram: 2 GB, 4 GB com Premium). Definido pela fila; 0 = sem limite (testes).
+     * Conferido ANTES de baixar quando o servidor informa o tamanho: não gasta 2 GB de internet à toa.
+     */
+    @Volatile var sizeLimit: () -> Long = { 0L }
+    fun checkSize(bytes: Long) {
+        val lim = try { sizeLimit() } catch (_: Exception) { 0L }
+        if (lim > 0 && bytes > lim) throw DlException("Vídeo de ${bytes / (1024 * 1024)} MB: maior que o limite do Telegram (${lim / (1024 * 1024)} MB)", permanent = true)
     }
 
     private suspend fun save(r: Response, out: File, progress: (Long, Long) -> Unit, startAt: Long = 0, total: Long = -1) {
@@ -334,12 +446,13 @@ object Downloader {
         if (len > 0 && got < len) { out.delete(); throw DlException("Download incompleto") }
     }
 
-    private suspend fun copy(ins: java.io.InputStream, os: OutputStream, start: Long, len: Long, progress: (Long, Long) -> Unit): Long {
+    /** [written] recebe o total gravado a cada bloco: se a conexão cair no meio, quem chama sabe de onde continuar. */
+    private suspend fun copy(ins: java.io.InputStream, os: OutputStream, start: Long, len: Long, progress: (Long, Long) -> Unit, written: ((Long) -> Unit)? = null): Long {
         val buf = ByteArray(256 * 1024); var got = start; var last = 0L
         while (true) {
             coroutineContext.ensureActive()
             val n = ins.read(buf); if (n < 0) break
-            os.write(buf, 0, n); got += n
+            os.write(buf, 0, n); got += n; written?.invoke(got)
             val now = System.currentTimeMillis(); if (now - last > 300) { last = now; progress(got, len) }
         }
         progress(got, len); return got
@@ -380,22 +493,52 @@ object Downloader {
         }
     }
 
-    private suspend fun text(url: String, referer: String?, headers: Map<String, String> = emptyMap()): String = Net.http.newCall(req(url, referer, headers)).await().use { r ->
-        if (!r.isSuccessful) throw DlException("HTTP ${r.code} na playlist"); r.body!!.string()
-    }
-    private suspend fun bytes(url: String, referer: String?, headers: Map<String, String> = emptyMap()): ByteArray = Net.http.newCall(req(url, referer, headers)).await().use { r ->
-        if (!r.isSuccessful) throw DlException("HTTP ${r.code} no segmento"); r.body!!.bytes()
+    /** Playlist + endereço FINAL (depois de redirecionamentos): os pedaços relativos são resolvidos contra ele. */
+    internal suspend fun textAt(url: String, referer: String?, headers: Map<String, String> = emptyMap()): Pair<String, String> =
+        Net.http.newCall(req(url, referer, headers)).await().use { r ->
+            if (!r.isSuccessful) throw DlException.http(r.code, "lista do vídeo (playlist)")
+            val body = r.body?.string().orEmpty()
+            val t = body.trimStart('\uFEFF', ' ', '\n', '\r', '\t')
+            if (!t.startsWith("#EXTM3U") && !t.startsWith("#EXT")) {
+                val looksHtml = t.startsWith("<") || t.contains("<html", true)
+                throw DlException(if (looksHtml) "A lista do vídeo veio como página (link expirado ou bloqueado)" else "A lista do vídeo (HLS) veio vazia ou inválida", expired = looksHtml)
+            }
+            r.request.url.toString() to body
+        }
+    private suspend fun text(url: String, referer: String?, headers: Map<String, String> = emptyMap()): String = textAt(url, referer, headers).second
+    private suspend fun bytes(url: String, referer: String?, headers: Map<String, String> = emptyMap()): ByteArray = bytesRange(url, referer, headers, null)
+
+    /**
+     * Pedaço (inteiro ou só [range], de EXT-X-BYTERANGE). Se o servidor ignorar o Range e devolver 200 com o
+     * arquivo todo, recorta a parte pedida (antes gravava o arquivo inteiro a cada pedaço).
+     */
+    internal suspend fun bytesRange(url: String, referer: String?, headers: Map<String, String>, range: LongRange?, what: String = "pedaço do vídeo"): ByteArray {
+        var rq = req(url, referer, headers)
+        if (range != null) rq = rq.newBuilder().header("Range", "bytes=${range.first}-${range.last}").header("Accept-Encoding", "identity").build()
+        return Net.http.newCall(rq).await().use { r ->
+            if (!r.isSuccessful) throw DlException.http(r.code, what)
+            val b = r.body?.bytes() ?: throw DlException("Resposta vazia no $what")
+            when {
+                range == null -> b
+                r.code == 206 -> b
+                // 200: veio tudo; recorta
+                b.size.toLong() > range.last -> b.copyOfRange(range.first.toInt(), range.last.toInt() + 1)
+                else -> throw DlException("Servidor não aceitou pedir só uma parte do $what (HTTP ${r.code})")
+            }
+        }
     }
 
     class Variant(val url: String, val bw: Long, val pixels: Long, val audio: String?, val height: Int = 0)
 
     /** Escolhe a maior qualidade (resolução, depois bitrate). maxHeight > 0 limita a altura (ajuste "Qualidade"). */
-    fun pickVariant(plUrl: String, pl: String, maxHeight: Int = 0): Variant? {
-        val all = allVariants(plUrl, pl)
-        if (maxHeight > 0) { val ok = all.filter { it.height in 1..maxHeight }; if (ok.isNotEmpty()) return best(ok) }
-        return best(all)
+    fun pickVariant(plUrl: String, pl: String, maxHeight: Int = 0): Variant? = rankVariants(plUrl, pl, maxHeight).firstOrNull()
+
+    /** Todas as qualidades da maior para a menor (dentro do limite de altura, se houver): se a melhor falhar, tenta a seguinte. */
+    fun rankVariants(plUrl: String, pl: String, maxHeight: Int = 0): List<Variant> {
+        val all = allVariants(plUrl, pl).sortedWith(compareByDescending<Variant> { it.pixels }.thenByDescending { it.bw })
+        if (maxHeight > 0) { val ok = all.filter { it.height in 1..maxHeight }; if (ok.isNotEmpty()) return ok + (all - ok.toSet()).reversed() }
+        return all
     }
-    private fun best(l: List<Variant>) = l.maxWithOrNull(compareBy<Variant>({ it.pixels }, { it.bw }))
     private fun allVariants(plUrl: String, pl: String): List<Variant> {
         val lines = pl.lines(); val out = ArrayList<Variant>()
         for (i in lines.indices) if (lines[i].startsWith("#EXT-X-STREAM-INF")) {
@@ -419,57 +562,110 @@ object Downloader {
         return Regex("""URI="([^"]+)"""").find(pick)?.groupValues?.get(1)?.let { Extract.abs(plUrl, it) }
     }
 
-    /** HLS: maior qualidade, segmentos em paralelo (ordem preservada), AES-128 e EXT-X-MAP. Sem recodificar. */
+    /** HLS: maior qualidade, segmentos em paralelo (ordem preservada), AES-128, EXT-X-MAP e EXT-X-BYTERANGE. Sem recodificar. */
     suspend fun hls(url: String, referer: String?, dir: File, title: String, progress: (Long, Long) -> Unit, parallel: Int = 16, maxHeight: Int = 0, headers: Map<String, String> = emptyMap()): File {
-        var plUrl = url; var pl = text(plUrl, referer, headers)
+        var (plUrl, pl) = textAt(url, referer, headers)
         // link de uma qualidade só (o player começou em 360p): procura a lista principal e baixa a maior
         if (maxHeight == 0 && headers.isEmpty() && !pl.contains("#EXT-X-STREAM-INF")) try {
             QualityBoost.masterFor(url, referer, pl)?.let { (m, h) ->
+                val got = textAt(m, referer, headers)
                 Trail.here("qualidade máxima", "o link era de uma qualidade só (${QualityUp.heightIn(url).takeIf { it > 0 }?.let { "${it}p" } ?: "?"}); achei a lista principal até ${h}p")
-                plUrl = m; pl = text(plUrl, referer, headers)
+                plUrl = got.first; pl = got.second
             }
         } catch (e: Exception) { if (e is kotlinx.coroutines.CancellationException) throw e }
         var audioUrl: String? = null
         if (pl.contains("#EXT-X-STREAM-INF")) {
-            val v = pickVariant(plUrl, pl, maxHeight) ?: throw DlException("Playlist sem variantes")
-            audioUrl = audioRendition(plUrl, pl, v.audio)
-            Trail.here("HLS: qualidade", "lista com ${Regex("#EXT-X-STREAM-INF").findAll(pl).count()} qualidade(s) → escolhida ${if (v.height > 0) "${v.height}p" else "a maior"}${if (audioUrl != null) " + áudio separado" else ""}")
-            plUrl = v.url; pl = text(plUrl, referer, headers)
+            val ranked = rankVariants(plUrl, pl, maxHeight)
+            if (ranked.isEmpty()) throw DlException("Lista HLS sem qualidades")
+            val master = plUrl; val masterPl = pl
+            var lastErr: Exception? = null
+            var chosen: Variant? = null
+            for (v in ranked.take(4)) {
+                try {
+                    val got = textAt(v.url, referer, headers)
+                    plUrl = got.first; pl = got.second; chosen = v; break
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    lastErr = e
+                    Trail.here("HLS: qualidade", "${if (v.height > 0) "${v.height}p" else "qualidade"} não abriu (${e.message?.take(60)}); tentando a próxima")
+                }
+            }
+            val v = chosen ?: throw (lastErr ?: DlException("Nenhuma qualidade da lista HLS abriu"))
+            audioUrl = audioRendition(master, masterPl, v.audio)
+            Trail.here("HLS: qualidade", "lista com ${ranked.size} qualidade(s) → escolhida ${if (v.height > 0) "${v.height}p" else "a maior"}${if (audioUrl != null) " + áudio separado" else ""}")
         }
         val base = File(dir, safe(title) + "_" + System.nanoTime())
         val video = media(plUrl, pl, referer, base.path + ".hls", parallel, progress, headers)
         if (audioUrl != null) {
-            val a = media(audioUrl, text(audioUrl, referer, headers), referer, base.path + ".a.hls", parallel, { _, _ -> }, headers)
+            val (aUrl, aPl) = textAt(audioUrl, referer, headers)
+            val a = media(aUrl, aPl, referer, base.path + ".a.hls", parallel, { _, _ -> }, headers)
             if (!a.renameTo(audioOf(video))) { a.copyTo(audioOf(video), true); a.delete() }
         }
         return video
     }
 
-    private class Seg(val url: String, val key: String?, val iv: ByteArray?, val seq: Long)
+    private class Seg(val url: String, val key: String?, val iv: ByteArray?, val seq: Long, val range: LongRange? = null)
+
+    /** "n@o" ou "n" (continua do fim do anterior) → faixa de bytes. */
+    internal fun parseByteRange(v: String, prevEnd: Long): LongRange? {
+        val n = v.substringBefore('@').trim().toLongOrNull() ?: return null
+        val o = if (v.contains('@')) v.substringAfter('@').trim().toLongOrNull() ?: return null else prevEnd
+        return if (n <= 0) null else o until o + n
+    }
+
+    /** Chave AES: URL http(s) ou data:...;base64,... (alguns players embutem a chave na lista). */
+    private fun dataKey(uri: String): ByteArray? {
+        if (!uri.startsWith("data:", true)) return null
+        val payload = uri.substringAfter(',', "")
+        return try {
+            if (uri.substringBefore(',').contains(";base64", true)) java.util.Base64.getDecoder().decode(payload)
+            else if (payload.matches(Regex("(?i)(0x)?[0-9a-f]{32}"))) payload.removePrefix("0x").removePrefix("0X").chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+            else java.net.URLDecoder.decode(payload, "ISO-8859-1").toByteArray(Charsets.ISO_8859_1)
+        } catch (_: Exception) { null }
+    }
 
     private suspend fun media(plUrl: String, pl: String, referer: String?, outBase: String, parallel: Int, progress: (Long, Long) -> Unit, headers: Map<String, String> = emptyMap()): File = coroutineScope {
-        if (Regex("""METHOD=SAMPLE-AES""").containsMatchIn(pl)) throw DlException("Vídeo protegido (DRM)")
-        val segs = ArrayList<Seg>(); var key: String? = null; var iv: ByteArray? = null; var seq = 0L; var mapUrl: String? = null
+        if (Regex("""METHOD=SAMPLE-AES""").containsMatchIn(pl)) throw DlException("Vídeo protegido (DRM): não dá para baixar", permanent = true)
+        val segs = ArrayList<Seg>(); var key: String? = null; var iv: ByteArray? = null; var seq = 0L
+        var mapUrl: String? = null; var mapRange: LongRange? = null
+        var pendingRange: String? = null; var lastEnd = 0L; var lastUrl: String? = null
+        val inlineKeys = HashMap<String, ByteArray>()
         for (l in pl.lines().map { it.trim() }) when {
-            l.startsWith("#EXT-X-MEDIA-SEQUENCE:") -> seq = l.substringAfter(':').toLongOrNull() ?: 0
-            l.startsWith("#EXT-X-MAP:") -> mapUrl = Regex("""URI="([^"]+)"""").find(l)?.groupValues?.get(1)?.let { Extract.abs(plUrl, it) }
+            l.startsWith("#EXT-X-MEDIA-SEQUENCE:") -> seq = l.substringAfter(':').trim().toLongOrNull() ?: 0
+            l.startsWith("#EXT-X-MAP:") -> {
+                mapUrl = Regex("""URI="([^"]+)"""").find(l)?.groupValues?.get(1)?.let { Extract.abs(plUrl, it) }
+                mapRange = Regex("""BYTERANGE="([^"]+)"""").find(l)?.groupValues?.get(1)?.let { parseByteRange(it, 0) }
+            }
+            l.startsWith("#EXT-X-BYTERANGE:") -> pendingRange = l.substringAfter(':').trim()
             l.startsWith("#EXT-X-KEY:") -> {
                 val m = Regex("""METHOD=([A-Z0-9-]+)""").find(l)?.groupValues?.get(1)
-                if (m == "NONE") { key = null; iv = null } else {
-                    key = Regex("""URI="([^"]+)"""").find(l)?.groupValues?.get(1)?.let { Extract.abs(plUrl, it) }
-                    iv = Regex("""IV=0[xX]([0-9a-fA-F]+)""").find(l)?.groupValues?.get(1)?.padStart(32, '0')?.chunked(2)?.map { it.toInt(16).toByte() }?.toByteArray()
+                if (m == null || m == "NONE") { key = null; iv = null } else {
+                    val fmt = Regex("""KEYFORMAT="([^"]+)"""").find(l)?.groupValues?.get(1)
+                    if (m != "AES-128" || (fmt != null && fmt != "identity")) throw DlException("Vídeo protegido (DRM $m): não dá para baixar", permanent = true)
+                    val uri = Regex("""URI="([^"]+)"""").find(l)?.groupValues?.get(1) ?: throw DlException("Lista HLS criptografada sem endereço da chave")
+                    val dk = dataKey(uri)
+                    key = if (dk != null) { inlineKeys[uri] = dk; uri } else Extract.abs(plUrl, uri)
+                        ?: throw DlException("Chave AES-128 com endereço que não consigo abrir (${uri.substringBefore(':')}:)", permanent = true)
+                    iv = Regex("""IV=0[xX]([0-9a-fA-F]+)""").find(l)?.groupValues?.get(1)?.padStart(32, '0')?.takeLast(32)?.chunked(2)?.map { it.toInt(16).toByte() }?.toByteArray()
                 }
             }
-            l.isNotEmpty() && !l.startsWith("#") -> { segs += Seg(Extract.abs(plUrl, l) ?: l, key, iv, seq); seq++ }
+            l.isNotEmpty() && !l.startsWith("#") -> {
+                val u = Extract.abs(plUrl, l) ?: l
+                val rg = pendingRange?.let { parseByteRange(it, if (u == lastUrl) lastEnd else 0) }
+                pendingRange = null
+                if (rg != null) { lastEnd = rg.last + 1; lastUrl = u }
+                segs += Seg(u, key, iv, seq, rg); seq++
+            }
         }
-        if (segs.isEmpty()) throw DlException("Playlist vazia")
-        Trail.here("HLS: pedaços", "${segs.size} pedaço(s)${if (mapUrl != null) " fMP4" else " TS"}${if (segs.any { it.key != null }) " com criptografia AES-128 (chave baixada com a mesma origem)" else ""} • de ${Trail.host(segs.first().url)} • origem ${Trail.host(referer).ifBlank { "nenhuma" }}")
-        val keys = HashMap<String, ByteArray>()
-        segs.mapNotNull { it.key }.distinct().forEach { keys[it] = retry { bytes(it, referer, headers) } }
+        if (segs.isEmpty()) throw DlException("Lista HLS sem pedaços (vazia)")
+        Trail.here("HLS: pedaços", "${segs.size} pedaço(s)${if (mapUrl != null) " fMP4" else " TS"}${if (segs.any { it.range != null }) " por faixa de bytes" else ""}${if (segs.any { it.key != null }) " com criptografia AES-128 (chave baixada com a mesma origem)" else ""} • de ${Trail.host(segs.first().url)} • origem ${Trail.host(referer).ifBlank { "nenhuma" }}")
+        val keys = HashMap<String, ByteArray>(inlineKeys)
+        segs.mapNotNull { it.key }.distinct().filter { it !in keys }.forEach { keys[it] = retry { bytesRange(it, referer, headers, null, "chave AES-128") } }
+        keys.values.forEach { k -> if (k.size != 16) throw DlException("A chave AES-128 veio errada (${k.size} bytes em vez de 16): link expirado ou bloqueado", expired = true) }
         val out = File(outBase + if (mapUrl != null) ".mp4" else ".ts")
         try {
             out.outputStream().buffered(1 shl 20).use { os ->
-                mapUrl?.let { os.write(retry { bytes(it, referer, headers) }) }
+                mapUrl?.let { os.write(retry { bytesRange(it, referer, headers, mapRange, "início do vídeo (EXT-X-MAP)") }) }
                 var total = 0L; var n = 0
                 // janela deslizante: até `parallel` segmentos em voo, gravados na ordem (com freio de memória global)
                 val window = ArrayDeque<kotlinx.coroutines.Deferred<ByteArray>>()
@@ -496,18 +692,25 @@ object Downloader {
     }
 
     private suspend fun fetchSeg(s: Seg, keys: Map<String, ByteArray>, referer: String?, headers: Map<String, String> = emptyMap()): ByteArray {
-        var data = retry { bytes(s.url, referer, headers) }
+        var data = retry { bytesRange(s.url, referer, headers, s.range) }
         if (s.key != null) {
             val k = keys[s.key]!!
             val ivb = s.iv ?: ByteArray(16).also { b -> var v = s.seq; for (j in 15 downTo 8) { b[j] = (v and 0xff).toByte(); v = v shr 8 } }
-            data = Cipher.getInstance("AES/CBC/PKCS5Padding").apply { init(Cipher.DECRYPT_MODE, SecretKeySpec(k, "AES"), IvParameterSpec(ivb)) }.doFinal(data)
+            data = try {
+                Cipher.getInstance("AES/CBC/PKCS5Padding").apply { init(Cipher.DECRYPT_MODE, SecretKeySpec(k, "AES"), IvParameterSpec(ivb)) }.doFinal(data)
+            } catch (e: java.security.GeneralSecurityException) {
+                throw DlException("Não consegui decifrar o pedaço #${s.seq} (chave AES errada ou pedaço corrompido)")
+            }
         }
         return data
     }
 
     private suspend fun <T> retry(n: Int = 3, f: suspend () -> T): T {
         var last: Exception? = null
-        repeat(n) { try { return f() } catch (e: Exception) { if (e is kotlinx.coroutines.CancellationException) throw e; last = e; kotlinx.coroutines.delay(1000) } }
+        repeat(n) { try { return f() } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            if (e is DlException && e.permanent) throw e
+            last = e; kotlinx.coroutines.delay(1000) } }
         throw last!!
     }
 

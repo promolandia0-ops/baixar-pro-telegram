@@ -201,6 +201,10 @@ object BrowserMseDownloader {
         if (!pageUrl.startsWith("http", true)) throw DlException("Endereço inválido para o navegador")
 
         // Se já temos manifest capturado desta página (do Navegador visível), tenta direto antes de abrir outro WebView
+        // motivos de cada tentativa que falhou: vão na mensagem final (antes eram engolidos e só aparecia "não capturou")
+        val why = LinkedHashSet<String>()
+        fun note(stage: String, e: Exception) { why += "$stage: " + (e.message?.take(90) ?: e.javaClass.simpleName) }
+        fun withWhy(msg: String) = if (why.isEmpty()) msg else msg + " (" + why.joinToString("; ") + ")"
         val preHint = MseCapture.snapshot(pageUrl)
         val preDash = preHint.manifests.lastOrNull { MseCapture.isDash(it) }
         if (preDash != null) {
@@ -208,6 +212,7 @@ object BrowserMseDownloader {
                 return MseDownloader.downloadDash(preDash, pageUrl, dir, f.title, maxHeight, progress = progress)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
+                note("DASH capturado", e)
             }
         }
         val preHls = preHint.manifests.lastOrNull { MseCapture.isHls(it) }
@@ -216,6 +221,7 @@ object BrowserMseDownloader {
                 return Downloader.hls(preHls.url, pageUrl, dir, f.title, progress, maxHeight = maxHeight, headers = preHls.headers)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
+                note("HLS capturado", e)
             }
         }
 
@@ -394,6 +400,7 @@ object BrowserMseDownloader {
                     return MseDownloader.downloadDash(dash, pageUrl, dir, f.title, maxHeight, progress = progress)
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
+                    note("DASH", e)
                 }
             }
             val hls = hint.manifests.lastOrNull { MseCapture.isHls(it) }
@@ -403,6 +410,7 @@ object BrowserMseDownloader {
                     return Downloader.hls(hls.url, pageUrl, dir, f.title, progress, maxHeight = maxHeight, headers = hls.headers)
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
+                    note("HLS", e)
                 }
             }
 
@@ -430,11 +438,12 @@ object BrowserMseDownloader {
                     out.delete()
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
+                    note("vídeo por faixas", e)
                 }
             }
 
             // Prioridade 3 (último recurso): captura bytes do appendBuffer por trilha via @JavascriptInterface
-            val wv = webView ?: throw DlException("Não foi possível capturar o vídeo pelo navegador")
+            val wv = webView ?: throw DlException(withWhy("Não foi possível capturar o vídeo pelo navegador"))
             withContext(Dispatchers.Main) {
                 try {
                     wv.evaluateJavascript("window.__bptCaptureBytes=true;window.__bptFlushInit&&window.__bptFlushInit();") {}
@@ -477,7 +486,7 @@ object BrowserMseDownloader {
                 if (hint.segments.size >= 2) {
                     return MseDownloader.downloadSegmentList(hint.segments, pageUrl, dir, f.title, progress = progress)
                 }
-                throw DlException("Navegador não capturou dados do player MSE")
+                throw DlException(withWhy("O navegador abriu a página mas o player não tocou nenhum vídeo"))
             }
 
             val videoTrack = nonEmpty.firstOrNull { it.kind == TrackKind.VIDEO || it.kind == TrackKind.MUXED }
