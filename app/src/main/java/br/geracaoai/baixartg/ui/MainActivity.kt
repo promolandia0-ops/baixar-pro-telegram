@@ -43,6 +43,7 @@ import java.text.DecimalFormat
 
 class MainActivity : ComponentActivity() {
     private val shared = mutableStateOf<String?>(null)
+    private val openTab = mutableStateOf<String?>(null)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -53,8 +54,8 @@ class MainActivity : ComponentActivity() {
         br.geracaoai.baixartg.core.Pipeline.start()
         br.geracaoai.baixartg.core.Dedupe.resumeDelete()   // retoma a fila salva (app aberto = pode iniciar o serviço)
         setContent {
-            val dark = isSystemInDarkTheme(); val ctx = LocalContext.current
-            AppTheme(dark) { Surface(color = MaterialTheme.colorScheme.background) { Root(shared) } }
+            val dark = isSystemInDarkTheme()
+            AppTheme(dark) { Surface(color = MaterialTheme.colorScheme.background) { Root(shared, openTab) } }
         }
     }
     override fun onPause() {
@@ -89,12 +90,13 @@ class MainActivity : ComponentActivity() {
     }
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); handle(intent) }
     private fun handle(i: Intent?) {
+        i?.getStringExtra("tab")?.let { openTab.value = it }
         if (i?.action == Intent.ACTION_SEND) i.getStringExtra(Intent.EXTRA_TEXT)?.let { t -> Regex("""https?://\S+""").find(t)?.value?.let { shared.value = it } }
     }
 }
 
 @Composable
-fun Root(shared: MutableState<String?>) {
+fun Root(shared: MutableState<String?>, openTab: MutableState<String?>) {
     val auth by Td.auth.collectAsState()
     var hasApi by remember { mutableStateOf(Prefs.apiId != 0) }
     val stage = when { !hasApi -> 0; auth !is TdApi.AuthorizationStateReady -> 1; else -> 2 }
@@ -103,7 +105,7 @@ fun Root(shared: MutableState<String?>) {
         when (s) {
             0 -> SetupScreen { hasApi = true }
             1 -> { LaunchedEffect(auth) { if (Prefs.apiId == 0) hasApi = false }; LoginScreen(auth) }
-            else -> MainShell(shared)
+            else -> MainShell(shared, openTab)
         }
     }
 }

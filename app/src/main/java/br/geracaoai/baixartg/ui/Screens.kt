@@ -53,14 +53,12 @@ enum class Tab(val label: String, val icon: ImageVector) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun MainShell(shared: MutableState<String?>) {
+fun MainShell(shared: MutableState<String?>, openTab: MutableState<String?>) {
     var tab by rememberSaveable { mutableStateOf(Tab.HOME) }
     var prevTab by rememberSaveable { mutableStateOf(Tab.HOME) }
     var settings by rememberSaveable { mutableStateOf(false) }
     fun goTab(t: Tab) { if (t != tab) { prevTab = tab; tab = t } }
     val homeText = rememberSaveable { mutableStateOf("") }
-    val perms = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
-    LaunchedEffect(Unit) { perms.launch(Manifest.permission.POST_NOTIFICATIONS) }
     LaunchedEffect(Unit) { Jobs.syncTelegram(auto = true) }
     LaunchedEffect(shared.value) { shared.value?.let { homeText.value = it; tab = Tab.HOME; shared.value = null } }
     val phase by Jobs.phase.collectAsState()
@@ -68,6 +66,8 @@ fun MainShell(shared: MutableState<String?>) {
     val active = items.count { it.st == St.DOWN || it.st == St.UP }
 
     var dedupe by rememberSaveable { mutableStateOf(false) }
+    // toque na notificação da fila: abre a aba Fila (antes o extra "tab" era ignorado)
+    LaunchedEffect(openTab.value) { if (openTab.value == "queue") { settings = false; dedupe = false; goTab(Tab.QUEUE); openTab.value = null } }
     if (dedupe) { BackHandler { dedupe = false }; DedupeScreen { dedupe = false }; return }
     if (settings) { BackHandler { settings = false }; SettingsScreen({ settings = false }) { settings = false; dedupe = true }; return }
     Scaffold(
@@ -476,7 +476,7 @@ fun LazyListScope.pipelinePanel(l: List<Pipeline.PItem>, filter: MutableState<In
                 (if (waiting > 0) " • $waiting na fila" else "") +
                 (if (analyzing > 0) " • $analyzing em análise" else "") +
                 (if (fail > 0) " • $fail falharam" else "") +
-                (if (skip > 0) " • $skip repetidos" else "") +
+                (if (skip > 0) " • $skip pulados" else "") +
                 (if (cancel > 0) " • $cancel cancelados" else "") +
                 (if (paused) " • PAUSADO" else if (running) " • ativo" else ""),
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -860,7 +860,7 @@ fun SettingsScreen(onClose: () -> Unit, onDedupe: () -> Unit = {}) {
                     visualTransformation = if (showTok) VisualTransformation.None else PasswordVisualTransformation(),
                     trailingIcon = { IconButton({ showTok = !showTok }) { Icon(if (showTok) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, "Mostrar") } }, modifier = Modifier.fillMaxWidth())
                 Text("Os vídeos são enviados pela sua conta para as Mensagens Salvas (sem limite de 50 MB do bot). O token só é verificado no teste.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                SwitchRow("Envio automático", "Depois de encontrar, já baixa e envia (Início e Varrer tudo).", auto) { auto = it }
+                SwitchRow("Envio automático", "Depois de encontrar, já baixa e envia (links colados no Início).", auto) { auto = it }
                 var visOn by remember { mutableStateOf(Prefs.visualDedupe) }
                 var hdOnly by remember { mutableStateOf(Prefs.minHeight > 0) }
                 SwitchRow("Só vídeos de 720p ou mais", "Vídeo abaixo de 720p não é enviado (confere a resolução real do arquivo). O app sempre procura a maior qualidade, mesmo com o player em 360p.", hdOnly) { hdOnly = it; Prefs.minHeight = if (it) 720 else 0 }

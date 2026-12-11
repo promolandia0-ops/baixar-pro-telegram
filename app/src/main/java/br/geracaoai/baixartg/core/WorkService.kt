@@ -40,7 +40,7 @@ class WorkService : Service() {
     }
 
     private fun notif(text: String, max: Int, p: Int): Notification {
-        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java).putExtra("tab", "queue"), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val stop = PendingIntent.getService(this, 1, Intent(this, WorkService::class.java).setAction(STOP), PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_stat).setContentTitle("Baixar pro Telegram").setContentText(text)
             .setOngoing(true).setOnlyAlertOnce(true).setContentIntent(open).setProgress(max, p, max == 0)
