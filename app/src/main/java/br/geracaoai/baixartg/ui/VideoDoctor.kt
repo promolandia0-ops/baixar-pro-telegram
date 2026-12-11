@@ -15,22 +15,13 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import br.geracaoai.baixartg.Prefs
 import br.geracaoai.baixartg.core.*
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withTimeoutOrNull
-import org.json.JSONObject
-import kotlin.coroutines.resume
 
 /**
  * "Diagnosticar e corrigir": quando a página não mostra vídeo, testa passo a passo por que não achou,
  * tenta corrigir cada problema sozinho e para assim que o vídeo aparece. O relatório não tem links.
  */
 object VideoDoctor {
-    enum class St { RUNNING, OK, FIXED, FAIL, INFO, SKIP }
-    data class Step(val title: String, val st: St, val detail: String = "")
-
     /** Estado da página, só leitura. */
     const val SNAP_JS = """(function(){try{
   var q=function(s){try{return document.querySelectorAll(s)}catch(e){return []}};
@@ -62,19 +53,6 @@ object VideoDoctor {
   if(el){el.scrollIntoView({block:'center'});return 1}
   window.scrollTo(0,document.body.scrollHeight/3);return 0;
 }catch(e){return -1}})()"""
-
-    suspend fun eval(web: WebView?, js: String, timeoutMs: Long = 6_000): String? {
-        val w = web ?: return null
-        return withTimeoutOrNull(timeoutMs) {
-            suspendCancellableCoroutine<String?> { c ->
-                try { w.evaluateJavascript(js) { r -> if (c.isActive) c.resume(r) } } catch (_: Exception) { if (c.isActive) c.resume(null) }
-            }
-        }
-    }
-
-    fun unq(raw: String?): String = try { org.json.JSONTokener(raw ?: "").nextValue() as? String ?: (raw ?: "") } catch (_: Exception) { raw ?: "" }
-
-    fun found(): Int = BrowserDetect.list.count { !it.sent }
 }
 
 @Composable

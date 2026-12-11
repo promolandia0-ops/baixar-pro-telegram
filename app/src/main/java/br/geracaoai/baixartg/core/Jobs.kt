@@ -58,8 +58,6 @@ object Jobs {
         .map { if (it.startsWith("http", true) || it.startsWith("mega:", true)) it else "https://$it" }
         .filter { Mega.looksLikeMega(it) || Mega.isMegaLink(it) || Extract.abs(it, it) != null }.distinct()
 
-    fun startCrawl(url: String) = startScan(listOf(url), Mode.SITE, false)
-
     /** Só roda quando o usuário toca no botão (nunca ao digitar). name = filtro por título/nome do vídeo. */
     fun startScan(urls0: List<String>, m: Mode, auto: Boolean, name: String = "") {
         if (job?.isActive == true) return
@@ -181,7 +179,7 @@ object Jobs {
                     flush()
                 }
                 // tamanho em segundo plano, depois da lista já aparecer
-            } catch (e: CancellationException) { stopped = true; flush(); status.value = "Busca parada. ${items.value.size} itens encontrados até agora."
+            } catch (e: CancellationException) { stopped = true; stopping.value = false; flush(); status.value = "Busca parada. ${items.value.size} itens encontrados até agora."
             } catch (e: Exception) { flush(); errors += e.message ?: "Erro na busca" }
             // "Fotos também": fotos de verdade das páginas, numa seção separada (não mexe nos vídeos)
             if (!stopped && Prefs.photos) try {
@@ -239,8 +237,11 @@ object Jobs {
                 else -> via + "$total $midia encontrado(s)" + (if (urls.size > 1) " em ${urls.size} links." else " nesta página.")
             }
             }
-            if (!stopped && autoAfter && items.value.any { it.sel }) { job = null; startTransfer() }
-            else {
+            if (!stopped && autoAfter && items.value.any { it.sel }) {
+                job = null; startTransfer()
+                // nada para enviar (tudo repetido/já enviado): não deixa a tela presa em "Procurando…"
+                if (phase.value == Phase.CRAWLING) phase.value = Phase.LIST
+            } else {
                 phase.value = Phase.LIST
                 if (!stopped && (m != Mode.SITE || items.value.size <= 300)) scope.launch { fetchSizes() }
             }
@@ -260,13 +261,6 @@ object Jobs {
     private fun queueKeys(t: Item): Set<String> = (sendKeys(t.f, t.xkeys) + MediaIdentity.keys(t.f)).toHashSet()
     fun alreadySent(f: Found, x: List<String> = emptyList()) = Sent.anySent(sendKeys(f, x)) || Sent.hasCanonical(f)
     private val busyStates = setOf(St.DOWN, St.READY, St.UP)
-    /** Já está na fila/enviando/enviado (qualquer lista). */
-    fun isQueuedOrSent(f: Found, x: List<String> = emptyList()): Boolean {
-        if (alreadySent(f, x)) return true
-        val k = (sendKeys(f, x) + MediaIdentity.keys(f)).toHashSet()
-        val running = job?.isActive == true
-        return items.value.any { (it.st in busyStates || it.st == St.DONE || it.sent || (running && it.st == St.WAIT)) && queueKeys(it).any { q -> q in k } }
-    }
     @Volatile private var lastEnqueueAt = 0L
 
     /**
@@ -312,10 +306,6 @@ object Jobs {
         if (start && startIds.isNotEmpty()) startTransfer(startIds)
         return startIds.size
     }
-
-    /** Itens vindos de fora da varredura (MEGA): entram na lista com o tamanho já conhecido. */
-    fun addExternal(list: List<Pair<Found, Long>>, start: Boolean): Boolean =
-        enqueue(list.map { Triple(it.first, it.second, emptyList()) }, start) >= 0
 
     /** Reenvia um vídeo do histórico (baixa de novo do site e manda pro Telegram). */
     fun resend(f: Found): Boolean {
@@ -555,5 +545,4 @@ object Jobs {
     }
 
     fun stop() { stopping.value = true; job?.cancel() }
-    val busy get() = job?.isActive == true
 }

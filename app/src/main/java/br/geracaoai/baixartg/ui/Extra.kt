@@ -43,37 +43,6 @@ import kotlinx.coroutines.withContext
 
 private val collectScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Default)
 
-/**
- * Botão de vídeos/fotos detectados, isolado: o relógio de 1 s e as contagens da lista só redesenham ESTE botão
- * (na 1.8.9 o relógio redesenhava a tela inteira do navegador a cada segundo, contando a lista toda duas vezes).
- */
-@Composable
-private fun DetectFab(modifier: Modifier, show: Boolean, onOpen: () -> Unit) {
-    val mode by BrowserDetect.mode
-    val detected by remember { derivedStateOf { if (BrowserDetect.mode.intValue == 1) 0 else BrowserDetect.list.count { !it.sent } } }
-    val marked by remember { derivedStateOf { BrowserDetect.list.count { it.sel && !it.sent } } }
-    val phN by remember { derivedStateOf { BrowserDetect.photos.size } }
-    val pendingN by BrowserDetect.pending
-    val photoBusy by BrowserDetect.photoBusy
-    val already by BrowserDetect.alreadyHere
-    val pageAt by BrowserDetect.pageAt
-    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(Unit) { while (true) { kotlinx.coroutines.delay(1_000); now = System.currentTimeMillis(); BrowserDetect.watchLoading(now) } }
-    val working = (if (mode == 1) 0 else pendingN) + (if (mode != 0) photoBusy else 0)
-    // "Procurando" tem prazo: sem nada novo em 25 s, diz que não há nada novo
-    val searching = detected == 0 && phN == 0 && working > 0 && (pageAt == 0L || now - pageAt < 25_000)
-    val none = when (mode) { 1 -> "Nenhuma foto nova"; 2 -> "Nenhum vídeo ou foto novo"; else -> "Nenhum vídeo novo" }
-    // sempre visível numa página aberta e o toque SEMPRE abre o painel (modo Vídeos/Fotos, marcar, baixar).
-    // Antes: com nada achado o toque copiava o diagnóstico e não dava pra trocar de modo.
-    if (show || detected > 0 || working > 0 || phN > 0 || already > 0) Box(modifier, contentAlignment = Alignment.BottomEnd) {
-        ExtendedFloatingActionButton(onClick = onOpen,
-            icon = { if (searching) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) else Icon(Icons.Rounded.VideoLibrary, null) },
-            text = { Text(if (detected > 0) (if (BrowserDetect.term.value.isNotBlank()) "$marked de $detected marcados" else "$detected vídeos") + (if (pendingN > 0) " (+$pendingN…)" else "") + (if (mode == 2 && phN > 0) " • $phN fotos" else "")
-                else if (phN > 0) "$phN fotos" + (if (photoBusy > 0) " (+…)" else "") else if (searching) (if (mode == 1) "Procurando fotos…" else "Procurando vídeos…")
-                else "$none nesta página" + (if (already > 0 && mode != 1) " • $already já na fila/enviados" else "")) })
-    }
-}
-
 /** Leva um link do Navegador para Filtrar ou Varrer tudo (a busca só começa quando o usuário tocar no botão). */
 object Handoff { val page = mutableStateOf<String?>(null); val site = mutableStateOf<String?>(null) }
 
@@ -110,11 +79,6 @@ object BrowserRuntime {
     @Volatile private var started = false
     fun adopt(w: WebView) { if (web !== w) web = w }
     fun detach() { web?.let { v -> (v.parent as? ViewGroup)?.removeView(v) } }
-    fun goBack(): Boolean {
-        val w = web ?: return false
-        if (!w.canGoBack()) return false
-        w.goBack(); return true
-    }
     fun onEnter() {
         if (started) return
         started = true
@@ -248,6 +212,9 @@ fun BrowserScreen(visible: Boolean = true, onLeaveTab: () -> Unit = {}, onUse: (
     val ctx = androidx.compose.ui.platform.LocalContext.current
     var sheet by remember { mutableStateOf(false) }
     val handler = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
+    // ao sair da tela (Configurações, Limpar repetidos) as leituras agendadas param; antes seguiam por até 5 min
+    // em paralelo com as da tela nova, presas ao WebView antigo
+    DisposableEffect(handler) { onDispose { handler.removeCallbacksAndMessages(null) } }
     // Coleta: no máximo 1 por vez e no máximo a cada ~1,2 s (antes: a cada rolagem + a cada 2,5 s, sem esperar a anterior
     // terminar, rodando o script de vídeo e o de foto juntos). JSON lido fora da thread da tela.
     val collectState = remember { object { var busy = false; var lastAt = 0L; var photoTurn = 0; var photoAt = 0L; var epoch = -1 } }
@@ -493,18 +460,7 @@ fun BrowserScreen(visible: Boolean = true, onLeaveTab: () -> Unit = {}, onUse: (
                                 enabled = current.startsWith("http"),
                                 onClick = { moreMenu = false; analyze = true },
                             )
-                            DropdownMenuItem(
-                                text = { Text("Usar esta página no app") },
-                                leadingIcon = { Icon(Icons.Rounded.Download, null) },
-                                enabled = current.startsWith("http"),
-                                onClick = { moreMenu = false; ask = true },
-                            )
-                            DropdownMenuItem(
-                                text = { Text(if (loadAllOn) "Parar carregamento" else "Carregar tudo (ver mais / páginas)") },
-                                leadingIcon = { Icon(if (loadAllOn) Icons.Rounded.Stop else Icons.Rounded.UnfoldMore, null) },
-                                enabled = current.startsWith("http") || loadAllOn,
-                                onClick = { moreMenu = false; if (loadAllOn) BrowserLoadMore.stop() else BrowserLoadMore.start(web) },
-                            )
+                            // "Usar" e "Carregar tudo" já são botões fixos na barra de baixo (não repetidos aqui)
                             DropdownMenuItem(
                                 text = { Text("Sobre cookies (sessão)") },
                                 leadingIcon = { Icon(Icons.Rounded.Lock, null) },
@@ -647,6 +603,8 @@ fun BrowserScreen(visible: Boolean = true, onLeaveTab: () -> Unit = {}, onUse: (
                     if (href != null) { view.loadUrl(href); return false }
                     val tr = resultMsg?.obj as? WebView.WebViewTransport ?: return false
                     val tmp = WebView(view.context)
+                    var tmpGone = false
+                    fun dropTmp() { if (tmpGone) return; tmpGone = true; try { tmp.stopLoading(); tmp.destroy() } catch (_: Exception) {} }
                     tmp.webViewClient = object : WebViewClient() {
                         override fun onRenderProcessGone(view: WebView?, detail: android.webkit.RenderProcessGoneDetail?): Boolean =
                             br.geracaoai.baixartg.core.CrashLog.rendererGone("auxiliar", view, detail)
@@ -654,12 +612,14 @@ fun BrowserScreen(visible: Boolean = true, onLeaveTab: () -> Unit = {}, onUse: (
                         fun take(u: String?) {
                             if (done || u == null) return
                             if (!u.startsWith("http", true)) return
-                            done = true; view.loadUrl(u); tmp.post { try { tmp.stopLoading(); tmp.destroy() } catch (_: Exception) {} }
+                            done = true; view.loadUrl(u); tmp.post { dropTmp() }
                         }
                         override fun shouldOverrideUrlLoading(w: WebView, r: android.webkit.WebResourceRequest): Boolean { take(r.url?.toString()); return true }
                         override fun onPageStarted(w: WebView, url: String?, favicon: Bitmap?) { take(url) }
                     }
                     tr.webView = tmp; resultMsg.sendToTarget()
+                    // janela que nunca navega (about:blank, script bloqueado) não pode ficar viva para sempre
+                    view.postDelayed({ dropTmp() }, 20_000)
                     return true
                 }
             }

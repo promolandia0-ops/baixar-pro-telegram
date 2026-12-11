@@ -119,9 +119,12 @@ fun SiteAnalyzeDialog(pageUrl: String, web: WebView?, onClose: () -> Unit) {
 
 private suspend fun evalJs(web: WebView?, script: String): String? {
     if (web == null) return null
-    return suspendCancellableCoroutine { cont ->
-        try {
-            web.evaluateJavascript(script) { raw -> if (cont.isActive) cont.resume(raw) }
-        } catch (_: Exception) { if (cont.isActive) cont.resume(null) }
+    // WebView destruído/travado nunca chama a resposta: sem prazo a janela ficava em "Lendo o player…" para sempre
+    return kotlinx.coroutines.withTimeoutOrNull(10_000) {
+        suspendCancellableCoroutine { cont ->
+            try {
+                web.evaluateJavascript(script) { raw -> if (cont.isActive) cont.resume(raw) }
+            } catch (_: Exception) { if (cont.isActive) cont.resume(null) }
+        }
     }
 }
