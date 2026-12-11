@@ -410,6 +410,26 @@ object Photos {
         return try { java.net.URL(java.net.URL(img.baseUri()), best).toString() } catch (_: Exception) { "" }
     }
 
+    /**
+     * A imagem existe? HEAD (com Referer e cookies do navegador); se o servidor não aceitar HEAD, pede só 1 byte.
+     * Página HTML no lugar da imagem (soft 404) ou 404/410 = não existe; erro de rede/recusa = não sabe.
+     */
+    suspend fun headProbe(url: String, referer: String?): PhotoGrab.Probe {
+        fun verdict(code: Int, ct: String?): PhotoGrab.Probe? = when {
+            code == 404 || code == 410 -> PhotoGrab.Probe.MISSING
+            code in 200..299 && ct != null && ct.contains("text/html", true) -> PhotoGrab.Probe.MISSING
+            code in 200..299 && (ct == null || ct.startsWith("image/", true) || ct.contains("octet-stream", true)) -> PhotoGrab.Probe.OK
+            else -> null
+        }
+        return try {
+            val rq = okhttp3.Request.Builder().url(url).apply { if (!referer.isNullOrBlank()) header("Referer", referer) }
+                .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8").build()
+            Net.browser.newCall(rq.newBuilder().head().build()).await().use { r -> verdict(r.code, r.header("Content-Type")) }
+                ?: Net.browser.newCall(rq.newBuilder().header("Range", "bytes=0-0").build()).await().use { r -> verdict(if (r.code == 206) 200 else r.code, r.header("Content-Type")) }
+                ?: PhotoGrab.Probe.UNKNOWN
+        } catch (e: Exception) { if (e is kotlinx.coroutines.CancellationException) throw e; PhotoGrab.Probe.UNKNOWN }
+    }
+
     /** Título para a legenda/lista. */
     fun title(p: Photo): String = TitleFix.clean(p.text.substringBefore("  ").take(120)).ifBlank { Extract.fileName(p.url) }
 }

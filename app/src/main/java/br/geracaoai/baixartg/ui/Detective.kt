@@ -50,7 +50,6 @@ object Detective {
         History.list.value.forEach { add(it.f, it.time, it.size, "histórico") }
         Pipeline.items.value.filter { it.st == Pipeline.PS.DONE }.forEach { add(it.f, if (it.id > 1_000_000_000_000L) it.id else 0L, -1, "fila: enviado") }
         Pipeline.items.value.filter { it.st == Pipeline.PS.SKIP }.forEach { add(it.f, if (it.id > 1_000_000_000_000L) it.id else 0L, -1, "fila: repetido") }
-        BrowserDetect.suppressed.toList().forEach { add(it.f, it.addedAt, -1, "já enviado nesta página") }
         return out.values.sortedWith(compareBy<Pair<HistEntry, String>> { if (Extract.host(it.first.f.page.ifBlank { it.first.f.url }) == currentHost) 0 else 1 }.thenByDescending { it.first.time }).take(30)
     }
 
@@ -489,17 +488,6 @@ object Detective {
                 log.done(if (ub > 0) St.FIXED else St.OK, if (ub > 0) "Fechei $ub janela(s)." else "nenhuma")
             }
 
-            // escondidos: por que estão escondidos; os que eram outro vídeo da mesma página voltam
-            if (full) {
-                val hid = BrowserDetect.suppressed.toList()
-                val back = BrowserDetect.recheckHidden()
-                if (hid.isNotEmpty()) {
-                    log.begin("Escondidos nesta página (${hid.size})")
-                    log.done(if (back > 0) St.FIXED else St.INFO, (if (back > 0) "$back voltaram para a lista: estavam escondidos só por serem da mesma página de outro vídeo já enviado. " else "") +
-                        "Motivos: " + hid.groupingBy { it.badge.ifBlank { "?" } }.eachCount().entries.joinToString("; ") { "${it.key} ×${it.value}" })
-                }
-            }
-
             // aprender com o vídeo de exemplo + repetir o método aprendido neste site
             learnLayer()
             applyLesson()
@@ -885,7 +873,7 @@ object Detective {
             val v = (videos() - startV).coerceAtLeast(0); val p = (BrowserDetect.photos.size - startP).coerceAtLeast(0)
             val l = lesson?.takeIf { it.site == host }
             val verdict = fixed ?: when {
-                v == 0 && l != null && l.via == "play" -> "Neste site o vídeo de exemplo foi achado quando o player tocou. Dê play no vídeo, deixe tocar uns 10 segundos e abra a lista (se for para Escondidos, toque em Mostrar escondidos)."
+                v == 0 && l != null && l.via == "play" -> "Neste site o vídeo de exemplo foi achado quando o player tocou. Dê play no vídeo, deixe tocar uns 10 segundos e abra a lista (se ele já foi enviado antes, ele não aparece: apague o histórico para ver de novo)."
                 v == 0 && l != null && l.via == "card" -> "Neste site o vídeo de exemplo veio dos cards da página de lista. Abra a página que mostra a lista de vídeos: o app abre cada um sozinho."
                 v > 0 || p > 0 -> "Pronto: " + listOfNotNull(if (v > 0) "$v vídeo(s)" else null, if (p > 0) "$p foto(s)" else null).joinToString(" e ") + " na lista."
                 drmMaybe -> "Não achei o vídeo e a página tem sinais de DRM. Copie o diagnóstico e mande no chat."

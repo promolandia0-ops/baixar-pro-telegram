@@ -3,7 +3,8 @@ package br.geracaoai.baixartg.core
 /**
  * Política de esconder vídeos no painel do navegador.
  * Só esconde se o item está ATIVO na fila agora, ou se o envio ao Telegram foi confirmado (DONE / markSent).
- * FAIL, SKIP (repetido), CANCEL, ANALYZE e chaves só "já pedidas" (queued_keys) NÃO escondem.
+ * Pulado por ser REPETIDO grava as marcas como já enviado (Pipeline.markDupSkipped) e por isso não aparece mais.
+ * FAIL, SKIP por outro motivo (qualidade mínima), CANCEL, ANALYZE e chaves só "já pedidas" (queued_keys) NÃO escondem.
  */
 object BrowserHide {
     const val LOADING_TIMEOUT_MS = 60_000L
@@ -25,7 +26,7 @@ object BrowserHide {
 
     fun badge(reason: Reason): String? = when (reason) {
         Reason.FAILED_BEFORE -> "falhou antes"
-        Reason.SKIPPED_BEFORE -> "repetido antes"
+        Reason.SKIPPED_BEFORE -> "pulado antes"
         Reason.CANCELLED_BEFORE -> "cancelado antes"
         else -> null
     }

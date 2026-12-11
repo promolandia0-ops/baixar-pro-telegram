@@ -71,7 +71,6 @@ object BrowserDiag {
         appendLine("coleta: ${collects}× última=${collectMs}ms pior=${collectMaxMs}ms  <img> na página=$lastImgs")
         appendLine("fotos (coletor ${PhotoGrab.VERSION}): imagens brutas=$lastRaw candidatas=$lastCands na lista=$lastKept")
         appendLine("script de fotos: ${if (BrowserDetect.photosOn.value) "ligado" else "desligado"}  rodou=$photoCalls respondeu=$photoReplies erros=$photoErrs" + (if (lastPhotoErr.isNotBlank()) "  último erro: $lastPhotoErr" else ""))
-        if (BrowserDetect.suppressed.isNotEmpty()) appendLine("escondidos: " + BrowserDetect.suppressed.toList().groupingBy { it.badge.ifBlank { "?" }.replace(Regex("«[^»]*»"), "«…»") }.eachCount().entries.joinToString("; ") { "${it.key} ×${it.value}" })
         if (counters.isNotEmpty()) appendLine("contadores: " + counters.entries.sortedBy { it.key }.joinToString("; ") { "${it.key}×${it.value.get()}" })
         if (photoRejects.isNotEmpty()) appendLine("fotos descartadas: " + photoRejects.entries.sortedByDescending { it.value.get() }.joinToString("; ") { "${it.key}×${it.value.get()}" })
         if (br.geracaoai.baixartg.core.BrowserProbeStats.fails.isNotEmpty()) appendLine("falhas ao medir foto: " + br.geracaoai.baixartg.core.BrowserProbeStats.fails.entries.sortedByDescending { it.value.get() }.joinToString("; ") { "${it.key}×${it.value.get()}" })
@@ -215,6 +214,26 @@ object BrowserDetect {
             photoThumb["ph:$k"] = c.thumb; if (c.w > 0 && c.h > 0) photoDim["ph:$k"] = "${c.w}×${c.h}"
             photos += Det("ph:$k", f, sel = term.value.isNotBlank() && photoMatches(f), keys = listOf(k))
             BrowserDiag.lastKept++
+            if (PhotoGrab.cdnOriginals(c.url).isNotEmpty() || (c.thumb.startsWith("http") && c.thumb != c.url)) verifyMax("ph:$k", c.url, c.thumb, page)
+        }
+    }
+    private val maxGate = Semaphore(4)
+    /**
+     * Resolução máxima conferida: se o CDN tem a ORIGINAL (sem -300x200, /w_320/, _thumb, =s320…) e ela existe (HEAD),
+     * a foto da lista passa a ser a original; se o endereço "melhorado" não existir, volta para a imagem da página.
+     */
+    private fun verifyMax(key: String, url: String, thumb: String, page: String) {
+        scope.launch {
+            val best = try { maxGate.withPermit { withTimeoutOrNull(15_000) { PhotoGrab.bestExisting(url, thumb) { u -> Photos.headProbe(u, page) } } } }
+                catch (e: Exception) { if (e is CancellationException) throw e; null } ?: return@launch
+            if (best == url) return@launch
+            withContext(Dispatchers.Main) {
+                val i = photos.indexOfFirst { it.key == key }
+                if (i >= 0 && photos[i].f.url == url) {
+                    photos[i] = photos[i].copy(f = photos[i].f.copy(url = best))
+                    BrowserDiag.inc(if (best == thumb) "foto: original não existe, ficou a da página" else "foto: trocada pela original (conferida)")
+                }
+            }
         }
     }
 
@@ -271,15 +290,15 @@ object BrowserDetect {
     }
     fun toggle(key: String, v: Boolean) { val i = list.indexOfFirst { it.key == key }; if (i >= 0 && !list[i].sent) list[i] = list[i].copy(sel = v) }
     val pending = mutableIntStateOf(0)
-    /** Cards desta página escondidos (só se estiver ativo na fila ou envio confirmado). */
+    /** Quantos vídeos desta página não entraram na lista por já estarem na fila ou já enviados (repetidos). Só o número. */
     val alreadyHere = mutableIntStateOf(0)
-    val suppressed = mutableStateListOf<Det>()
+    private val hiddenHere = HashSet<String>()
     /** Fotos sendo conferidas agora (posts abertos / tamanhos medidos). */
     val photoBusy = mutableIntStateOf(0)
     private fun busy(d: Int) { scope.launch(Dispatchers.Main) { photoBusy.intValue = (photoBusy.intValue + d).coerceAtLeast(0) } }
     /** Quando a página atual começou a abrir (para o "Procurando…" ter fim). */
     val pageAt = androidx.compose.runtime.mutableLongStateOf(0L)
-    fun newPage() { if (!BrowserLoadMore.navigating) BrowserLoadMore.stop(); alreadyHere.intValue = 0; suppressed.clear(); pageAt.longValue = System.currentTimeMillis(); BrowserDiag.resetPage() }
+    fun newPage() { if (!BrowserLoadMore.navigating) BrowserLoadMore.stop(); alreadyHere.intValue = 0; hiddenHere.clear(); pageAt.longValue = System.currentTimeMillis(); BrowserDiag.resetPage() }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val gate = Semaphore(10)
     /** Posts de foto que precisam de WebView: no máximo 1 por vez, para não tirar vagas dos vídeos. */
@@ -320,48 +339,10 @@ object BrowserDetect {
         alreadyHere.intValue = 0
         pending.intValue = 0
         scope.launch(Dispatchers.Main) {
-            hidden.clear(); suppressed.clear(); alreadyHere.intValue = 0
+            hidden.clear(); hiddenHere.clear(); alreadyHere.intValue = 0
             for (i in list.indices) if (list[i].sent || list[i].badge.isNotBlank()) list[i] = list[i].copy(sent = false, badge = "")
             for (i in photos.indices) if (photos[i].sent) photos[i] = photos[i].copy(sent = false)
         }
-    }
-    /** Confere de novo os escondidos: os que só batiam pela página (outro vídeo) voltam para a lista. Só thread principal. */
-    fun recheckHidden(): Int {
-        val back = suppressed.toList().filter { d -> try { wrongHide(d.f, hideKeys(d.f, d.keys)) } catch (_: Exception) { false } }
-        if (back.isEmpty()) return 0
-        suppressed.removeAll(back.toSet()); alreadyHere.intValue = suppressed.size
-        synchronized(seenCards) { back.forEach { d -> d.keys.forEach { k -> if (keys[k]?.startsWith("x:") == true) keys.remove(k) } } }
-        back.forEach { d ->
-            Trail.add(listOf(d.f.url, d.f.page), "voltou dos escondidos", "era outro vídeo na mesma página")
-            if (list.none { it.key == d.key }) list += d.copy(sent = false, sel = matches(d.f), badge = "")
-        }
-        return back.size
-    }
-
-    /** Botão Limpar: tira tudo dos Escondidos (e da lista os que vieram de lá marcados como repetido). Não voltam nesta página. */
-    fun clearHidden(): Int {
-        val n = suppressed.size
-        suppressed.clear(); alreadyHere.intValue = 0
-        list.removeAll { it.badge.startsWith("REPETIDO") || it.badge.startsWith("qualidade baixa") || it.badge.startsWith("na fila") }
-        return n
-    }
-
-    fun showHidden(): Int {
-        val bring = synchronized(this) { suppressed.toList().also { suppressed.clear() } }
-        alreadyHere.intValue = 0
-        synchronized(seenCards) {
-            keys.entries.filter { it.value.startsWith("x:") }.map { it.key }.forEach { keys.remove(it) }
-        }
-        var n = 0
-        for (d in bring) {
-            if (list.none { it.key == d.key }) {
-                val rep = d.badge.startsWith("REPETIDO") || d.badge.startsWith("na fila") || d.badge.startsWith("qualidade baixa")
-                list += d.copy(sent = false, sel = !rep, force = false, badge = d.badge.ifBlank { "escondido antes" })
-                Trail.add(listOf(d.f.url, d.f.page), "você tocou em Mostrar escondidos", d.badge)
-                n++
-            }
-        }
-        return n
     }
     fun watchLoading(now: Long = System.currentTimeMillis()) {
         val stale = list.filter { it.state == 1 && BrowserHide.loadingTimedOut(it.addedAt, now) }
@@ -612,13 +593,6 @@ object BrowserDetect {
                     list[i] = list[i].copy(f = keepTitle, sel = if (nowOk) matches(keepTitle) else list[i].sel, keys = pk, state = 0,
                         badge = if (nowOk) "" else list[i].badge, force = if (nowOk) false else list[i].force)
                 }
-            } else {
-                // escondido: se chegou uma versão melhor do mesmo vídeo (ex.: você trocou o player para 1080), fica a melhor
-                val j = suppressed.indexOfFirst { d -> d.keys.any { it in ks } || (d.f.kind != Kind.PHOTO && MediaIdentity.same(d.f, f)) }
-                if (j >= 0 && MediaIdentity.isBetter(f, suppressed[j].f)) {
-                    suppressed[j] = suppressed[j].copy(f = f.copy(title = TitleFix.pick(suppressed[j].f.title, f.title).ifBlank { f.title }))
-                    Trail.addOnce(listOf(f.url, f.page), "escondido atualizado", "versão melhor do mesmo vídeo${if (f.quality > 0) " (${f.quality}p)" else ""}")
-                }
             }
             synchronized(seenCards) { ks.forEach { keys[it] = hitKey } }
             return
@@ -750,7 +724,7 @@ object BrowserDetect {
         }
         return r
     }
-    /** Motivo em português de um item escondido (aparece na aba Escondidos e no rastro). */
+    /** Motivo em português de um repetido não mostrado (vai só para o rastro). */
     fun hideWhyText(f: Found, ks: List<String>): String {
         val hk = hideKeys(f, ks)
         val w = Pipeline.hideWhy(f, hk)
@@ -768,13 +742,14 @@ object BrowserDetect {
     }
     /** Só esconde se está ATIVO na fila agora ou se o envio foi confirmado. FAIL/SKIP/CANCEL e queued_keys sozinhos não escondem. */
     private fun blocked(f: Found, ks: List<String>): Boolean = BrowserHide.shouldHide(hideReasonOf(f, ks))
+    /**
+     * Repetido (já na fila ou já enviado): NÃO aparece em lugar nenhum (não existe mais a seção "escondidos").
+     * Só conta para o número "já na fila/enviados" e fica no rastro. Volta a aparecer se o histórico for apagado.
+     */
     private fun rememberHidden(card: String, f: Found, pk: List<String>, reason: BrowserHide.Reason) {
         val k = if (f.url != card && f.kind != Kind.SERVER && f.kind != Kind.MSE) "h:" + MediaIdentity.canonicalMedia(f.url) else "card:" + normPage(card)
-        val why = try { hideWhyText(f, pk) } catch (_: Exception) { "" }
-        val j = suppressed.indexOfFirst { it.key == k }
-        if (j >= 0 && MediaIdentity.isBetter(f, suppressed[j].f)) suppressed[j] = suppressed[j].copy(f = f)
-        if (j < 0) { suppressed += Det(k, f, keys = pk, badge = why.ifBlank { BrowserHide.badge(reason).orEmpty() }); Trail.addOnce(listOf(f.url, f.page, card), "escondido", why) }
-        alreadyHere.intValue = suppressed.size
+        if (hiddenHere.add(k)) Trail.addOnce(listOf(f.url, f.page, card), "repetido: não mostrado", try { hideWhyText(f, pk) } catch (_: Exception) { reason.name })
+        alreadyHere.intValue = hiddenHere.size
     }
 
     /** Some da lista na hora, grava como "já pedido" e entra na fila (se houver envio rodando, entra assim que ele terminar). */
@@ -1300,16 +1275,6 @@ fun BrowserVideosSheet(onDismiss: () -> Unit, onSent: (String) -> Unit, onLoadAl
                     Text("Mostrar só os marcados", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
                     Switch(onlyChecked, { onlyChecked = it })
                 }
-                val hiddenN by BrowserDetect.alreadyHere
-                if (hiddenN > 0) Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton({ BrowserDetect.clearHidden() }) { Icon(Icons.Rounded.DeleteSweep, null, Modifier.size(18.dp)); Spacer(Modifier.width(4.dp)); Text("Limpar") }
-                OutlinedButton({ BrowserDetect.showHidden() }, Modifier.weight(1f)) {
-                    val hs = BrowserDetect.suppressed.toList()
-                    val rep = hs.count { it.badge.startsWith("REPETIDO") }
-                    val low = hs.count { it.badge.startsWith("qualidade baixa") }
-                    Text("Mostrar os $hiddenN escondidos" + listOfNotNull(if (rep > 0) "$rep repetido(s)" else null, if (low > 0) "$low abaixo de ${Prefs.minHeight}p" else null).joinToString(", ").let { if (it.isNotBlank()) " ($it)" else "" }, maxLines = 2)
-                }
-                }
                 Button({
                     BrowserDetect.sendAsync(checked, onSent)
                 }, Modifier.fillMaxWidth().padding(top = 4.dp), enabled = checked.isNotEmpty()) { Icon(Icons.Rounded.Download, null); Spacer(Modifier.width(8.dp)); Text("Baixar marcados (${checked.size})") }
@@ -1318,10 +1283,9 @@ fun BrowserVideosSheet(onDismiss: () -> Unit, onSent: (String) -> Unit, onLoadAl
                         ListItem(
                             headlineContent = { Text(d.f.title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
                             supportingContent = { Text((when (d.state) { 1 -> "carregando…"; 2 -> "não achou vídeo"; else -> d.f.typeLabel + (if (d.f.quality > 0) " • ${MediaIdentity.qualityLabel(d.f.quality)}" else if (d.f.kind == Kind.HLS) " • maior qualidade" else "") + " • " + (when (d.f.kind) { Kind.SERVER -> "via servidor"; Kind.MSE -> "pelo navegador"; else -> "pronto" }) }) + (if (d.badge.isNotBlank()) " • " + d.badge else "") + if (d.sent) " • Já enviado" else "") },
-                            leadingContent = { Checkbox(d.sel && !d.sent && !d.badge.startsWith("REPETIDO"), { v -> BrowserDetect.toggle(d.key, v) }, enabled = !d.sent && !d.badge.startsWith("REPETIDO")) },
+                            leadingContent = { Checkbox(d.sel && !d.sent, { v -> BrowserDetect.toggle(d.key, v) }, enabled = !d.sent) },
                             trailingContent = {
-                                val rep = d.badge.startsWith("REPETIDO")
-                                TextButton({ BrowserDetect.sendAsync(listOf(d), onSent) }, enabled = !d.sent && !rep) { Text(if (rep) "Repetido" else if (d.force || d.badge.isNotBlank()) "Baixar mesmo assim" else "Baixar") }
+                                TextButton({ BrowserDetect.sendAsync(listOf(d), onSent) }, enabled = !d.sent) { Text(if (d.force || d.badge.isNotBlank()) "Baixar mesmo assim" else "Baixar") }
                             })
                     }
                 }

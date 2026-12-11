@@ -58,7 +58,7 @@ for(var i=0;i<imgs.length&&out.length<600;i++){var img=imgs[i];raw++;
     var a=img.closest('a[href]');var lo=linkOrig(a);
     var set=pickSet(img.getAttribute('srcset')||img.getAttribute('data-srcset')||'');
     try{var pic=img.closest('picture');if(pic)pic.querySelectorAll('source').forEach(function(s){var b=pickSet(s.getAttribute('srcset')||s.getAttribute('data-srcset')||'');if(b.u&&(b.w>set.w||(!set.w&&b.x>set.x)))set=b})}catch(e){}
-    var big=abs(img.getAttribute('data-full')||img.getAttribute('data-full-url')||img.getAttribute('data-large')||img.getAttribute('data-large-file')||img.getAttribute('data-orig-file')||img.getAttribute('data-zoom-src')||img.getAttribute('data-zoom-image')||img.getAttribute('data-hi-res-src')||img.getAttribute('data-highres')||'');
+    var big=abs(img.getAttribute('data-full')||img.getAttribute('data-full-url')||img.getAttribute('data-large')||img.getAttribute('data-large-file')||img.getAttribute('data-orig-file')||img.getAttribute('data-zoom-src')||img.getAttribute('data-zoom-image')||img.getAttribute('data-hi-res-src')||img.getAttribute('data-highres')||img.getAttribute('data-full-src')||img.getAttribute('data-original-src')||img.getAttribute('data-src-large')||img.getAttribute('data-big')||'');
     var lazy=abs(img.getAttribute('data-src')||img.getAttribute('data-lazy-src')||img.getAttribute('data-original')||img.getAttribute('data-lazy')||img.getAttribute('data-url')||'');
     var nw=img.naturalWidth||0,nh=img.naturalHeight||0;if(!cur){nw=0;nh=0}
     var r=img.getBoundingClientRect(),rw=r.width||0,rh=r.height||0;
@@ -67,7 +67,7 @@ for(var i=0;i<imgs.length&&out.length<600;i++){var img=imgs[i];raw++;
     if(lo){u=lo;s='link'}
     else if(big){u=big;s='big'}
     else if(set.u&&(set.w>nw||(!set.w&&set.x>1)||!cur)){u=set.u;s='srcset';if(set.w){w=set.w;h=nw?Math.round(set.w*nh/nw):(rw?Math.round(set.w*rh/rw):0)}}
-    else if(lazy&&(!cur||JUNKURL.test(cur)||(img.complete&&nw>0&&nw<=10))){u=lazy;s='lazy'}
+    else if(lazy&&lazy!==cur&&(!cur||JUNKURL.test(cur)||(img.complete&&nw>0&&nw<500))){u=lazy;s='lazy'}
     else if(cur){u=cur;w=nw;h=nh}
     else if(lazy){u=lazy;s='lazy'}
     if(!u){R('sem endereço');continue}
@@ -75,7 +75,7 @@ for(var i=0;i<imgs.length&&out.length<600;i++){var img=imgs[i];raw++;
     if(posters[base]||(cur&&posters[cur.split('?')[0]])){R('capa de vídeo');continue}
     if(!lo&&videoCard(a)){R('miniatura de vídeo');continue}
     if(JUNKURL.test(u)&&!lo){R('ícone/sprite/anúncio');continue}
-    var known=Math.max(w,h,nw,nh);
+    var known=s==='lazy'?Math.max(w,h):Math.max(w,h,nw,nh);
     var shown=Math.max(rw,rh);
     var nm=(img.className&&typeof img.className==='string'?img.className:'')+' '+(img.id||'')+' '+(img.getAttribute('alt')||'');
     if(JUNKNAME.test(nm)&&Math.max(known,shown*2)<400){R('ícone/logo');continue}
@@ -193,9 +193,68 @@ return JSON.stringify({v:VER,n:imgs.length,raw:raw,p:out,r:rej,ms:Date.now()-T0}
     private val CROP_DIR = Regex("""/(?:crop|cropped|square|squares|thumbs?|small)/""", RegexOption.IGNORE_CASE)
     private val CROP_Q = setOf("crop", "fit", "aspect", "sq", "s", "resize", "quality", "q")
 
+    // ---------------- CDNs que põem o tamanho no endereço ----------------
+    private val CLOUDINARY = Regex("""(/(?:image|video)/(?:upload|fetch|private|authenticated)/)((?:[a-z]{1,3}_[^/,]+,?)+/)+""", RegexOption.IGNORE_CASE)
+    private val PATH_W = Regex("""/(?:w|h|width|height|c|q)_\d+(?:,[a-z]{1,3}_[^/]+)*(?=/)""", RegexOption.IGNORE_CASE)
+    private val PATH_WXH = Regex("""/(?:resize/|fit/|crop/|thumbnail/|thumbs?/)?\d{2,4}x\d{2,4}(?:q\d+)?(?=/[^/]+\.(?:jpe?g|png|webp|gif|avif))""", RegexOption.IGNORE_CASE)
+    private val GUC_EQ = Regex("""=(?:[swh]\d{1,4}|w\d{1,4}-h\d{1,4})(?:-[a-z0-9-]+)?$""", RegexOption.IGNORE_CASE)
+    private val GUC_PATH = Regex("""/[swh]\d{1,4}(?:-[a-z0-9-]+)?/(?=[^/]+$)""", RegexOption.IGNORE_CASE)
+    private val SHOPIFY = Regex("""_(?:\d{1,4}x\d{0,4}|x\d{1,4}|pico|icon|thumb|small|compact|medium|large|grande)(?:_crop_[a-z]+)?(?:@\dx)?(?=\.(?:jpe?g|png|webp|gif)(?:[?#]|$))""", RegexOption.IGNORE_CASE)
+    private val TUMBLR = Regex("""_(?:75sq|100|250|400|500|540|640)(?=\.(?:jpe?g|png|gif|webp)$)""", RegexOption.IGNORE_CASE)
+    private val FLICKR = Regex("""_[sqtmnwzc](?=\.(?:jpe?g|png)$)""", RegexOption.IGNORE_CASE)
+    private val PINIMG = Regex("""(pinimg\.com)/\d{2,4}x\d{0,4}/""", RegexOption.IGNORE_CASE)
+    private val THUMB_PREFIX = Regex("""/(?:thumb|thumbnail|tn|small|sm)[_-](?=[^/]+\.(?:jpe?g|png|webp|gif)(?:[?#]|$))""", RegexOption.IGNORE_CASE)
+    private val NEXT_IMG = Regex("""/_next/image/?\?(?:.*&)?url=([^&#]+)""", RegexOption.IGNORE_CASE)
+
+    /**
+     * Endereço da ORIGINAL em CDNs/plataformas que põem o tamanho na URL (melhor primeiro). Não confere nada: quem chama
+     * confere se existe (HEAD) antes de trocar ([bestExisting]) ou compara os bytes ao baixar (PhotoResolve).
+     */
+    fun cdnOriginals(u: String): List<String> {
+        if (!u.startsWith("http", true)) return emptyList()
+        val out = LinkedHashSet<String>()
+        val noQ = u.substringBefore('#').substringBefore('?')
+        NEXT_IMG.find(u)?.let { m -> try { java.net.URLDecoder.decode(m.groupValues[1], "UTF-8") } catch (_: Exception) { null }
+            ?.let { d -> if (d.startsWith("http")) out += d else if (d.startsWith("/")) out += u.substringBefore("/_next/") + d } }
+        if (CLOUDINARY.containsMatchIn(u)) out += CLOUDINARY.replace(u.substringBefore('?'), "$1")
+        if (u.contains("googleusercontent.com", true) || u.contains("ggpht.com", true) || u.contains("bp.blogspot.com", true)) {
+            if (GUC_EQ.containsMatchIn(noQ)) out += GUC_EQ.replace(noQ, "=s0")
+            if (GUC_PATH.containsMatchIn(noQ)) out += GUC_PATH.replace(noQ, "/s0/")
+        }
+        if (u.contains("cdn.shopify.com", true) || u.contains("/cdn/shop/", true)) SHOPIFY.replace(noQ, "").let { if (it != noQ) out += it }
+        if (u.contains("tumblr.com", true)) TUMBLR.replace(noQ, "_1280").let { if (it != noQ) out += it }
+        if (u.contains("staticflickr.com", true) || u.contains("flickr.com", true)) FLICKR.replace(noQ, "_b").let { if (it != noQ) out += it }
+        if (u.contains("pinimg.com", true)) PINIMG.replace(noQ, "$1/originals/").let { if (it != noQ) out += it }
+        if (u.contains("preview.redd.it", true)) out += noQ.replace("preview.redd.it", "i.redd.it", ignoreCase = true)
+        if (Regex("""(?i)^https?://i\d\.wp\.com/""").containsMatchIn(u)) out += noQ
+        PATH_W.replace(noQ, "").let { if (it != noQ && it.length > 12) out += it }
+        PATH_WXH.replace(noQ, "").let { if (it != noQ && it.length > 12) out += it }
+        THUMB_PREFIX.replace(noQ, "/").let { if (it != noQ) out += it }
+        out.remove(u)
+        return out.toList()
+    }
+
+    enum class Probe { OK, MISSING, UNKNOWN }
+
+    /**
+     * Foto da lista em resolução máxima, conferida: troca pela original do CDN só se ela EXISTIR (probe = HEAD). Se o
+     * endereço já "melhorado" (sem -300x200, /thumb/…) não existir, volta para a versão vista na página (nunca fica sem foto).
+     * url = escolhido pela página/script; thumb = imagem mostrada na página.
+     */
+    suspend fun bestExisting(url: String, thumb: String, probe: suspend (String) -> Probe): String {
+        val tried = HashSet<String>()
+        suspend fun ok(u: String) = tried.add(u) && probe(u) == Probe.OK
+        for (o in (cdnOriginals(url) + (if (thumb.startsWith("http")) cdnOriginals(thumb) else emptyList())).distinct()) if (o != url && ok(o)) return o
+        if (!thumb.startsWith("http") || thumb == url) return url
+        if (probe(url) != Probe.MISSING) return url
+        for (v in upgradeVariants(thumb)) if (v != url && ok(v)) return v
+        return thumb
+    }
+
     /** Gera variações prováveis da URL original sem recorte/miniatura (para comparar por bytes). */
     fun upgradeVariants(u: String): List<String> {
         val out = LinkedHashSet<String>()
+        cdnOriginals(u).forEach { out += it }
         val up = upgradeStrong(u)
         if (up != u) out += up
         for (baseUrl in listOf(up, u)) {

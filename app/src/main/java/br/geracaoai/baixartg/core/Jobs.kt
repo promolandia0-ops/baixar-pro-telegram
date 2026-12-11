@@ -544,11 +544,15 @@ object Jobs {
 
     @Volatile var onCleared: (() -> Unit)? = null
     private fun notifyCleared() { try { onCleared?.invoke() } catch (_: Throwable) {} }
-    fun clearHistory() { Sent.clear(); VisualHash.clear(); Prefs.synced = false; items.update { l -> l.map { if (it.sent) it.copy(sent = false) else it } }; notifyCleared(); syncStatus.value = "Histórico apagado." }
-    /** Apaga só a lista visível do Histórico (os envios feitos). A memória de “já enviado” continua. */
-    fun clearHistoryList() { History.clear(); notifyCleared(); syncStatus.value = "Lista do histórico apagada." }
-    /** Apaga a memória de “já enviado”: os itens voltam a poder ser baixados no navegador. */
-    fun clearSentMemory() { Sent.clear(); VisualHash.clear(); Prefs.synced = false; items.update { l -> l.map { if (it.sent) it.copy(sent = false) else it } }; notifyCleared(); syncStatus.value = "Memória de já enviado apagada." }
+    /**
+     * Apagar histórico: apaga TUDO o que a deduplicação usa ([DedupMemory]). Os vídeos/fotos já enviados ou pulados como
+     * repetidos voltam a aparecer no navegador e na busca e podem ser baixados de novo.
+     */
+    fun clearHistory() {
+        DedupMemory.clearAll()
+        items.update { l -> l.map { if (it.sent) it.copy(sent = false) else it } }
+        notifyCleared(); syncStatus.value = "Histórico apagado: os vídeos já enviados voltam a aparecer."
+    }
 
     fun stop() { stopping.value = true; job?.cancel() }
     val busy get() = job?.isActive == true
