@@ -77,7 +77,9 @@ object Net {
     /** Varredura e busca do site: timeouts curtos, muita paralelismo, HTTP/2 quando o site oferece. */
     val fast: OkHttpClient = newClient(5, 8, 8, 12, 128, 32, 64)
     /** Cliente com timeout longo para o servidor (Render pode demorar para acordar / yt-dlp). */
-    val slow: OkHttpClient = http.newBuilder().connectTimeout(90, TimeUnit.SECONDS).readTimeout(300, TimeUnit.SECONDS).build()
+    const val SLOW_CONNECT_S = 90L
+    const val SLOW_READ_S = 300L
+    val slow: OkHttpClient = http.newBuilder().connectTimeout(SLOW_CONNECT_S, TimeUnit.SECONDS).readTimeout(SLOW_READ_S, TimeUnit.SECONDS).build()
     /** Só do navegador (detecção): conexões e fila de pedidos próprias — nunca espera atrás dos downloads/envios da fila. */
     val browser: OkHttpClient = newClient(8, 20, 20, 40, 64, 16, 16)
     val browserSlow: OkHttpClient = newClient(30, 45, 45, 50, 16, 8, 8)

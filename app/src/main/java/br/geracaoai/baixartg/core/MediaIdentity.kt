@@ -108,8 +108,7 @@ object MediaIdentity {
         val base = stripQueryNoParams(url)
         val stripped = stripQuality(base)
         // volta ao comportamento da v1.9.7; só preserva query identificadora (id, vid, etc.) se o arquivo for genérico
-        val stem = fileStem(url)
-        val iq = if (!usefulStem(stem)) mediaIdQuery(url) else ""
+        val iq = if (!fileIdentifies(url)) mediaIdQuery(url) else ""
         return if (iq.isNotEmpty()) stripped + iq else stripped
     }
 
@@ -126,6 +125,18 @@ object MediaIdentity {
 
     fun usefulStem(stem: String): Boolean = stem.length >= 3 && stem !in WEAK_STEMS
 
+    private val MEDIA_FILE = Regex("""\.(?:mp4|webm|m3u8|mpd|mov|m4v|mkv|ts|flv|avi|3gp|ogv|ogg)$""", RegexOption.IGNORE_CASE)
+    /**
+     * O nome do arquivo identifica o vídeo? Só quando é um ARQUIVO de mídia (…/aula-3.mp4) com nome próprio; aí a query
+     * é assinatura/validade. Script (get_video.php, watch.php, view_video.php, /play) ou nome genérico (video.mp4): quem
+     * diz qual é o vídeo é a query (id=, viewkey=, key=…). Antes "get_video.php?id=1" e "?id=2" viravam o mesmo vídeo.
+     */
+    fun fileIdentifies(url: String): Boolean {
+        val path = try { URI(url.trim().substringBefore('#').replace(" ", "%20")).rawPath ?: "" } catch (_: Exception) { url.substringBefore('?') }
+        val file = path.trimEnd('/').substringAfterLast('/')
+        return MEDIA_FILE.containsMatchIn(file) && usefulStem(fileStem(url))
+    }
+
     fun mediaDir(url: String): String {
         var d = stripQueryNoParams(url).substringBeforeLast('/')
         while (DIR_QUALITY.containsMatchIn(d)) {
@@ -137,8 +148,7 @@ object MediaIdentity {
     }
 
     fun mediaIdQuery(url: String): String {
-        val stem = fileStem(url)
-        if (usefulStem(stem)) return ""
+        if (fileIdentifies(url)) return ""
         val q = url.substringBefore('#').substringAfter('?', "")
         if (q.isBlank()) return ""
         // parâmetros de id conhecidos (como antes) + qualquer outro que não seja rastreio/assinatura/tempo/qualidade.
@@ -163,8 +173,9 @@ object MediaIdentity {
         if (media.isNotBlank()) out += if ('?' in media) "m:$media" else "m:$media$pq"
         val page = canonicalPage(f.page)
         val rawStem = fileStem(f.url)
-        if (page.isNotBlank() && usefulStem(rawStem)) out += "ps:$page|$rawStem"
-        if (usefulStem(rawStem) && rawStem.length >= 8) out += "s:$rawStem"
+        val byFile = fileIdentifies(f.url)
+        if (page.isNotBlank() && byFile) out += "ps:$page|$rawStem"
+        if (byFile && rawStem.length >= 8) out += "s:$rawStem"
         if ((Extract.isHls(f.url) || Extract.isDash(f.url)) && !usefulStem(rawStem)) {
             val dir = mediaDir(f.url)
             if (dir.length >= 8 && '/' in dir) {

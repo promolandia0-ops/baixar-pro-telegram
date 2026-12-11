@@ -353,12 +353,21 @@ object Pipeline {
      * Pulado por ser REPETIDO (mesmo vídeo já enviado): grava as marcas deste link também como "já enviado", para ele
      * não voltar a aparecer na lista do navegador/busca nem ser baixado de novo. Apagar o histórico tira essas marcas.
      */
-    private fun markDupSkipped(t: PItem, msg: String, ks: Set<String> = emptySet(), extra: List<String> = emptyList()) {
-        try {
+    private fun markDupSkipped(t: PItem, msg: String, ks: Set<String> = emptySet(), extra: List<String> = emptyList(), strong: Boolean = false) {
+        // Só grava como "já enviado" quando a identidade é FORTE (mesmo arquivo/hash ou mesmo id/link do vídeo).
+        // Por marca fraca (duração+tamanho, imagem parecida, nome de arquivo) fica só como pulado, visível na fila,
+        // e pode voltar a aparecer no navegador (revisão R1: vídeo diferente sumia de vez).
+        if (strong) try {
             val f = t.f
             if (f != null) { if (isPhoto(t)) Sent.markPhotoSent(sentKeys(t) + extra) else Sent.markSent(f, sentKeys(t) + extra) }
         } catch (_: Exception) {}
         markSkipped(t, msg, ks)
+    }
+
+    /** O item bate com o histórico por uma marca forte? (ver [isStrongDupKey]) */
+    private fun strongSent(t: PItem): Boolean {
+        val f = t.f ?: return false
+        return (sentKeys(t) + Sent.keysOf(f)).any { isStrongDupKey(it) && Sent.has(it) }
     }
 
     /** Apagar histórico: tira da fila os enviados e os pulados (eles também contam como "já enviado" na hora de esconder). */
@@ -606,7 +615,7 @@ object Pipeline {
             if (cur.id in userCancel) { markCancelled(cur); continue }
             val f = cur.f!!
             if (!cur.force && sentBefore(cur)) {
-                markDupSkipped(cur, "já enviado antes (pulado)")
+                markDupSkipped(cur, "já enviado antes (pulado)", strong = strongSent(cur))
                 continue
             }
             val ks = claimKeys(cur)
@@ -671,12 +680,30 @@ object Pipeline {
 
     private fun Boolean?.orFalse() = this ?: false
 
-    /** Limite para chegar o PRIMEIRO byte em cada etapa (0 = sem limite: o navegador pode esperar vaga). */
+    /**
+     * Limite para chegar o PRIMEIRO byte em cada etapa (0 = sem limite: o navegador pode esperar vaga).
+     * "server": o servidor só começa a mandar bytes depois de processar o vídeo (Render acordando + yt-dlp); o cliente
+     * Net.slow espera até [Net.SLOW_READ_S] s por leitura, então o limite vem dele (+ conexão + folga) e nunca corta antes.
+     */
     internal fun firstByteLimit(step: String): Long = when (step) {
         "navegador" -> 0L
-        "server" -> 240_000L          // Render acordando + yt-dlp
+        "server" -> (Net.SLOW_CONNECT_S + Net.SLOW_READ_S + 60L) * 1000L
         else -> 120_000L
     }
+
+    /** Link novo da página no lugar do antigo: só se for o MESMO vídeo (ou o item é a própria página/servidor). */
+    internal fun refreshAccepts(oldF: Found, nf: Found): Boolean {
+        if (nf.kind == Kind.PHOTO) return false
+        val pageBased = oldF.kind == Kind.SERVER || oldF.kind == Kind.MSE || Extract.abs(oldF.page, oldF.page) == Extract.abs(oldF.url, oldF.url)
+        return pageBased || MediaIdentity.same(nf, oldF)
+    }
+
+    /**
+     * Marca forte de identidade: mesmo arquivo (hash "h:"), mesmo id de vídeo no site ("vid:"), mesmo link exato ("v:"/"n:"/
+     * "u:") ou id do Bunkr. Fraca (nome do arquivo, pasta, página, título, duração…): pode ser OUTRO vídeo.
+     */
+    internal fun isStrongDupKey(k: String): Boolean =
+        k.startsWith("h:") || k.startsWith("vid:") || k.startsWith("v:") || k.startsWith("n:") || k.startsWith("u:") || k.startsWith("bk:") || k.startsWith("bf:")
 
     /** Roda [block]; se em [limitMs] não chegar nenhum byte ([gotByte]), desiste com motivo claro. */
     internal suspend fun <T> firstByteWatch(limitMs: Long, gotByte: () -> Boolean, block: suspend () -> T): T = coroutineScope {
@@ -792,9 +819,10 @@ object Pipeline {
             val resolvable = { x: Found -> x.kind != Kind.PHOTO && x.page.startsWith("http", true) && !Extract.isVideoUrl(x.page) }
             /**
              * Reabre a página e pega um link NOVO (link assinado/expirado). Devolve true se trocou o link.
-             * strict = só aceita se for o mesmo vídeo (o comportamento antigo, no fim de tudo, aceitava qualquer um).
+             * Sempre estrito: só aceita o MESMO vídeo (antes, no último recurso, aceitava qualquer vídeo da página e mandava
+             * outro no lugar do pedido, marcando o pedido como enviado — revisão R1, erro 3).
              */
-            suspend fun refresh(why: String, strict: Boolean = true): Boolean {
+            suspend fun refresh(why: String): Boolean {
                 if (!resolvable(f) || hasTried(tried, "resolve")) return false
                 tried = markTried(tried, "resolve")
                 upd(t.id, persist = false) { it.copy(tried = tried, msg = "$why: reabrindo a página para pegar link novo…") }
@@ -803,8 +831,7 @@ object Pipeline {
                 if (nf == null || nf.kind == Kind.PHOTO || nf.url == f.url) return false
                 // página com vários vídeos: só troca se for o MESMO vídeo (link novo do mesmo arquivo); nunca baixa outro no lugar
                 val oldF = f
-                val pageBased = oldF.kind == Kind.SERVER || oldF.kind == Kind.MSE || Extract.abs(oldF.page, oldF.page) == Extract.abs(oldF.url, oldF.url)
-                if (strict && !pageBased && !MediaIdentity.same(nf, oldF)) {
+                if (!refreshAccepts(oldF, nf)) {
                     Trail.add(listOf(oldF.url, t.page, oldF.page, nf.url), "download: link da página é de outro vídeo", "mantive o link original")
                     return false
                 }
@@ -866,7 +893,7 @@ object Pipeline {
                     if (runStep("resolve-dl", { Downloader.download(nf, dir, Prefs.server, 0, fast = true, serverFallback = false, progress = prog()) })) break
                 }
             }
-            if (file == null && !(lastErr as? DlException)?.permanent.orFalse() && refresh("nenhuma etapa funcionou", strict = false)) {
+            if (file == null && !(lastErr as? DlException)?.permanent.orFalse() && refresh("nenhuma etapa funcionou")) {
                 val nf = f
                 runStep("resolve-dl") { Downloader.download(nf, dir, Prefs.server, 0, fast = true, progress = prog()) }
             }
@@ -914,7 +941,7 @@ object Pipeline {
             // Idempotência: confere de novo logo antes de enviar
             val fk = Jobs.fileKey(file)
             if (!t.force && ((fk != null && Sent.has(fk)) || sentBefore(t))) {
-                markDupSkipped(t, "mesmo arquivo já enviado antes (pulado)", ks, listOfNotNull(fk))
+                markDupSkipped(t, "mesmo arquivo já enviado antes (pulado)", ks, listOfNotNull(fk), strong = (fk != null && Sent.has(fk)) || strongSent(t))
                 return
             }
             // Resolução real e repetido pela duração (lê só as informações do arquivo; funciona com o navegador aberto)
@@ -931,12 +958,7 @@ object Pipeline {
                     markDupSkipped(t, "repetido: mesmo vídeo que «${prev.take(80)}» (mesma duração, mesmo site)", ks, listOfNotNull(fk))
                     return
                 }
-                // mesmo site + mesmo título (longo, não genérico) + mesma duração (±1 s) de um já enviado
-                val tdProbe = DupKeys.titleDurProbe(t.page.ifBlank { f.page.ifBlank { f.url } }, t.title, ((meta.durMs + 500) / 1000).toInt())
-                if (!t.force && tdProbe.any { Sent.has(it) }) {
-                    markDupSkipped(t, "repetido: mesmo título e mesma duração de um vídeo já enviado", ks, listOfNotNull(fk))
-                    return
-                }
+                // (título + duração não pula mais: vídeos diferentes de uma série têm o mesmo título e a mesma duração)
             }
             // Repetido pela imagem (muito rigoroso; na dúvida envia). Nunca apaga nada: só pula e deixa "Enviar mesmo assim".
             var vfp: VisualHash.Fp? = null
@@ -981,8 +1003,7 @@ object Pipeline {
                 if (t.id in userCancel || e is UserCancelException) { markCancelled(t, ks); return }
                 stalled(t, ks, "envio"); return
             } finally { itemJobs.remove(t.id); beat.remove(t.id) }
-            val tdKey = meta?.let { DupKeys.titleDurKey(t.page.ifBlank { f.page.ifBlank { f.url } }, t.title, ((it.durMs + 500) / 1000).toInt()) }
-            if (isPhoto(t)) Sent.markPhotoSent(sentKeys(t) + listOfNotNull(fk)) else Sent.markSent(f, sentKeys(t) + listOfNotNull(fk, tdKey)); History.add(f, size)
+            if (isPhoto(t)) Sent.markPhotoSent(sentKeys(t) + listOfNotNull(fk)) else Sent.markSent(f, sentKeys(t) + listOfNotNull(fk)); History.add(f, size)
             if (meta != null) VideoQuality.markSent(siteHost, meta.durMs, t.title, size, meta.w, meta.h)
             Trail.add(listOf(f.url, t.page, f.page), "Telegram: enviado ✓", "marcas gravadas como já enviado: " + sentKeys(t).plus(Sent.keysOf(f)).map { it.substringBefore(':') }.distinct().joinToString())
             synchronized(claimed) { claimed.removeAll(claimKeys(t)) }

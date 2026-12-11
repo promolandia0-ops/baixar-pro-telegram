@@ -29,13 +29,27 @@ object DupKeys {
         "w", "h", "width", "height", "dl", "download", "autoplay", "muted", "loop", "controls", "rel", "showinfo", "playsinline",
     )
 
+    /**
+     * Nomes curtos/genéricos que às vezes são rastreio/tempo e às vezes SÃO o id do vídeo (watch.php?s=123, play?key=abc,
+     * view?t=55). Só são jogados fora quando sobra outro parâmetro que identifica o vídeo; sozinhos, ficam (na dúvida,
+     * vídeos diferentes não viram "o mesmo").
+     */
+    private val AMBIGUOUS = setOf("s", "t", "ts", "time", "start", "end", "key", "src", "source", "q", "e", "st", "h", "w", "dl", "from", "via")
+    /** Nome que diz claramente que é assinatura/validade (wmsAuthSign, hdnts, X-Amz-Signature, policy…). */
+    private val SIGN_NAME = Regex("""(?i)(?:sign|auth|token|expire|hmac|policy|credential|nonce|session|signature|^sig$|^hash$)""")
+
     fun isNoiseParam(name: String): Boolean {
         val n = name.lowercase()
-        return n in NOISE || n.startsWith("utm_") || n.startsWith("x-amz-") || n.startsWith("x-goog-") || n.startsWith("pk_") || n.startsWith("mtm_")
+        if (n in AMBIGUOUS) return false
+        return n in NOISE || n.startsWith("utm_") || n.startsWith("x-amz-") || n.startsWith("x-goog-") || n.startsWith("pk_") || n.startsWith("mtm_") || SIGN_NAME.containsMatchIn(n)
     }
 
-    /** Valor que parece assinatura/validade (hexa/base64 longo ou carimbo de tempo), mesmo com outro nome de parâmetro. */
-    private val TOKEN_VAL = Regex("""^(?:[A-Za-z0-9+/=_\-.~%]{40,}|[0-9a-fA-F]{24,}|1[5-9]\d{8}|1[5-9]\d{11})$""")
+    /** Carimbo de tempo (segundos ou milissegundos desde 2017+): nunca é id de vídeo fora de um parâmetro de id. */
+    private val TIMESTAMP = Regex("""^1[5-9]\d{8}(?:\d{3})?$""")
+    /** Valor que é só a qualidade (q=720, res=1080p, quality=hd): o mesmo vídeo em outra qualidade. */
+    private val QUALITY_VAL = Regex("""(?i)^(?:(?:144|240|360|480|540|576|720|1080|1440|2160)p?|hd|sd|fhd|uhd|4k|low|high|medium)$""")
+    /** Valor longo que pode ser assinatura (hexa/base64) — ou o id do vídeo (stream.php?f=<hash>). */
+    private val TOKEN_VAL = Regex("""^(?:[A-Za-z0-9+/=_\-.~%]{40,}|[0-9a-fA-F]{24,})$""")
 
     /**
      * URL normalizada: esquema https, host minúsculo sem www./m., sem porta padrão, sem fragmento, sem barra final,
@@ -50,16 +64,30 @@ object DupKeys {
         "https://$host$port$path" + (if (q.isEmpty()) "" else "?$q")
     } catch (_: Exception) { u.trim().substringBefore('#') }
 
-    /** Parâmetros que sobram (identificadores), "nome=valor" com nome minúsculo, em ordem. */
-    fun keptQuery(rawQuery: String): String =
-        rawQuery.split('&').mapNotNull { part ->
-            if (part.isBlank()) return@mapNotNull null
+    /**
+     * Parâmetros que sobram (identificadores), "nome=valor" com nome minúsculo, em ordem.
+     * - id conhecido (id, v, viewkey…): sempre fica;
+     * - rastreio/assinatura claros (utm_*, token, expires, *Sign*…) e carimbo de tempo: sempre saem;
+     * - ambíguos (s, t, key, src, q… ou valor hexa/base64 longo sem nome de assinatura): só saem se sobrar outro
+     *   parâmetro que identifique o vídeo. Antes saíam sempre e "play?key=A"/"play?key=B" viravam o mesmo vídeo.
+     */
+    fun keptQuery(rawQuery: String): String {
+        val keep = ArrayList<String>(); val weak = ArrayList<String>()
+        for (part in rawQuery.split('&')) {
+            if (part.isBlank()) continue
             val n = part.substringBefore('=').lowercase()
             val v = part.substringAfter('=', "")
-            if (n.isBlank() || isNoiseParam(n) || v.isBlank()) null
-            else if (TOKEN_VAL.matches(v) && !isIdName(n)) null
-            else "$n=$v"
-        }.sorted().joinToString("&")
+            if (n.isBlank() || v.isBlank()) continue
+            when {
+                isIdName(n) -> keep += "$n=$v"
+                isNoiseParam(n) -> {}
+                TIMESTAMP.matches(v) || QUALITY_VAL.matches(v) -> {}
+                n in AMBIGUOUS || TOKEN_VAL.matches(v) -> weak += "$n=$v"
+                else -> keep += "$n=$v"
+            }
+        }
+        return keep.ifEmpty { weak }.sorted().joinToString("&")
+    }
 
     private val ID_NAMES = setOf("id", "v", "vid", "video", "video_id", "videoid", "viewkey", "file", "file_id", "fileid", "media", "media_id", "mediaid", "mid", "clip", "clip_id", "item", "item_id", "post", "post_id", "slug", "code", "asset", "asset_id", "episode", "ep", "docid", "p")
     private fun isIdName(n: String) = n in ID_NAMES
@@ -111,7 +139,9 @@ object DupKeys {
         GENERIC_PAGE.find(x.rawPath ?: "")?.let { m ->
             val id = m.groupValues[1]
             // id precisa ter número (ou ser misto e longo): "/video/aula" não é id
-            if (id.any(Char::isDigit) && (id.length >= 3) && !(id.length == 4 && id.all(Char::isDigit) && id.startsWith("20"))) return "vid:$site:" + id.lowercase()
+            // "/video/720p", "/video/1080" são qualidade, não id
+            val isRes = Regex("""(?i)^(?:(?:144|240|360|480|540|576|720|1080|1440|2160)p?|[1-8]k)$""").matches(id)
+            if (id.any(Char::isDigit) && (id.length >= 3) && !isRes && !(id.length == 4 && id.all(Char::isDigit) && id.startsWith("20"))) return "vid:$site:" + id.lowercase()
         }
         GENERIC_Q.find(x.rawQuery ?: "")?.let { return "vid:$site:" + it.groupValues[2].lowercase() }
         return null
@@ -157,8 +187,9 @@ object DupKeys {
         if (f.url.startsWith("http")) out += "n:" + cleanUrl(f.url)
         videoId(f.url)?.let { out += it }
         if (f.page.isNotBlank() && f.page != f.url) knownSiteId(f.page, singleOnly = true)?.let { out += it }
-        val dur = durationFromText(f.extra) ?: durationFromText(f.title)
-        if (dur != null) titleDurKey(f.page.ifBlank { f.url }, f.title, dur)?.let { out += it }
+        // "td:" (título + duração) NÃO entra mais: dois vídeos diferentes de uma série/aula com o mesmo título longo e a
+        // mesma duração viravam "o mesmo" e o 2º sumia como já enviado (revisão R1, erro 6). Sem outra evidência segura,
+        // título+duração não identifica um vídeo.
         return out.toList()
     }
 }

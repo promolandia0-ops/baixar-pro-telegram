@@ -96,9 +96,9 @@ class F3DedupPhotoTest {
         // título curto/genérico não identifica nada
         assertNull(DupKeys.titleDurKey("https://site.com", "Vídeo", 754))
         assertNull(DupKeys.titleDurKey("https://site.com", "Revisão completa", 2))
-        // card com duração no texto ganha a chave
+        // R1 (erro 6): título+duração NÃO vira mais marca de identidade (juntava vídeos diferentes de uma série)
         val f = Found("https://cdn.site.com/a/x.mp4", "https://site.com/v/1", "Revisão completa de anatomia", Kind.DIRECT, extra = "Revisão completa de anatomia 12:34")
-        assertTrue(k in Sent.keysOf(f))
+        assertFalse(k in Sent.keysOf(f))
     }
 
     // ---------------- não baixa repetido ----------------

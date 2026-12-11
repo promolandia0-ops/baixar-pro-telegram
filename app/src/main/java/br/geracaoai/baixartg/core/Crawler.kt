@@ -379,6 +379,22 @@ object Extract {
         if (old.isNullOrBlank()) ctx[url] = t.take(400) else if (!old.contains(t.take(40))) ctx[url] = (old + " " + t).trim().take(500)
     }
 
+    private val PREVIEW_MARK = Regex("""(?i)preview|hover|thumb|teaser|trailer-mini|mini[-_]?video""")
+    /**
+     * Prévia de card, com evidência FORTE: <video> mudo E em loop, sem controles, dentro do link para a página de OUTRO
+     * vídeo, e ainda (a) o card tem a miniatura <img> por baixo, ou (b) o vídeo/endereço se diz prévia (class, id, atributos data-, 
+     * nome "preview", "hover", "thumb", "teaser"). Vídeo curto estilo GIF (imgur/gifv, post de mídia) não tem isso e fica.
+     */
+    internal fun isHoverPreview(v: Element, src: String, pageUrl: String): Boolean {
+        if (v.tagName() != "video" || v.hasAttr("controls") || !v.hasAttr("muted") || !v.hasAttr("loop")) return false
+        val a = v.closest("a[href]") ?: return false
+        val link = abs(pageUrl, a.attr("href")) ?: return false
+        if (isVideoUrl(link) || link.substringBefore('#').trimEnd('/') == pageUrl.substringBefore('#').trimEnd('/')) return false
+        val marks = v.className() + " " + v.id() + " " + v.attributes().joinToString(" ") { it.key } + " " + (v.parent()?.className() ?: "")
+        val hasThumb = a.select("img").any { it !== v }
+        return hasThumb || PREVIEW_MARK.containsMatchIn(marks) || isPreviewVideo(src)
+    }
+
     fun parse(pageUrl: String, html: String): PageResult {
         val doc: Document = Jsoup.parse(html, pageUrl)
         val site = doc.selectFirst("meta[property=og:site_name]")?.attr("content")?.trim().orEmpty()
@@ -449,11 +465,7 @@ object Extract {
         doc.select("video[src], video source[src], source[src], video[data-src], source[data-src], video[data-url], source[data-url]").forEach { e ->
             val v = e.closest("video") ?: e
             val u = e.attr("src").ifBlank { e.attr("data-src") }.ifBlank { e.attr("data-url") }
-            if (v.tagName() == "video" && !v.hasAttr("controls") && (v.hasAttr("muted") || v.hasAttr("loop"))) {
-                val link = v.closest("a[href]")?.let { abs(pageUrl, it.attr("href")) }
-                if (link != null && !isVideoUrl(link) && link.substringBefore('#').trimEnd('/') != pageUrl.substringBefore('#').trimEnd('/'))
-                    abs(pageUrl, u)?.let { hoverPreviews += it }
-            }
+            if (isHoverPreview(v, u, pageUrl)) abs(pageUrl, u)?.let { hoverPreviews += it }
             val type = e.attr("type")
             if (type.isNotBlank()) addTyped(u, type, nearby(v)) else addVideo(u, nearby(v))
             abs(pageUrl, u)?.let { sameVideo[it] = System.identityHashCode(v) }

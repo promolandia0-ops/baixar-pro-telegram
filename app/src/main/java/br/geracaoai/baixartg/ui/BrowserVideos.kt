@@ -298,7 +298,9 @@ object BrowserDetect {
     private fun busy(d: Int) { scope.launch(Dispatchers.Main) { photoBusy.intValue = (photoBusy.intValue + d).coerceAtLeast(0) } }
     /** Quando a página atual começou a abrir (para o "Procurando…" ter fim). */
     val pageAt = androidx.compose.runtime.mutableLongStateOf(0L)
-    fun newPage() { if (!BrowserLoadMore.navigating) BrowserLoadMore.stop(); alreadyHere.intValue = 0; hiddenHere.clear(); pageAt.longValue = System.currentTimeMillis(); BrowserDiag.resetPage() }
+    fun newPage() { if (!BrowserLoadMore.navigating) BrowserLoadMore.stop(); alreadyHere.intValue = 0; hiddenHere.clear(); pageAt.longValue = System.currentTimeMillis(); BrowserDiag.resetPage()
+        // página nova: a busca de qualidade maior pode rodar de novo (antes o vídeo de qualidade baixa aparecia 1x por sessão)
+        mem.newPage() }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val gate = Semaphore(10)
     /** Posts de foto que precisam de WebView: no máximo 1 por vez, para não tirar vagas dos vídeos. */
@@ -323,10 +325,11 @@ object BrowserDetect {
             seenCards.clear(); keys.clear(); processed.clear(); seenCardThumbs.clear()
             hidden.values.forEach { d -> d.keys.forEach { keys[it] = d.key }; keys[d.key] = d.key }
         }
-        list.clear(); followed.clear(); framesRead.clear()
+        list.clear(); followed.clear(); mem.clear()
     }
     /** Zera toda a memória em RAM/disco de duplicados do navegador (chamado ao limpar histórico/Apagar tudo/fila/falhas). */
     fun clearDedupMemory() {
+        mem.clear()
         jobs.values.forEach { it.cancel() }; jobs.clear()
         loadedHosts.clear(); relaunched = 0
         synchronized(seenCards) {
@@ -398,7 +401,8 @@ object BrowserDetect {
      * As conferências de "já enviado/na fila" (histórico inteiro + fila) rodam FORA da tela; só o resultado vai
      * para a thread principal (antes travava a tela a cada vídeo detectado). Mesmas regras de antes.
      */
-    private val boosted = java.util.Collections.synchronizedSet(HashSet<String>())
+    /** Buscas de qualidade maior e iframes lidos (regras de limpeza em [PageMemory]). */
+    private val mem = PageMemory()
     private val maxqAsked = java.util.Collections.synchronizedSet(HashSet<String>())
     /** Player na maior qualidade (uma vez por página): o player passa a pedir o 1080 e ele entra na lista. */
     fun askMaxQuality(page: String) {
@@ -435,7 +439,6 @@ object BrowserDetect {
     }
 
     /** iframes/embeds já abertos (por página), para não buscar o mesmo de novo a cada leitura. */
-    private val framesRead = java.util.Collections.synchronizedSet(HashSet<String>())
     private val htmlScan = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
         Thread({ android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND); r.run() }, "html-scan").apply { isDaemon = true }
     }.asCoroutineDispatcher()
@@ -457,8 +460,12 @@ object BrowserDetect {
             }
             val title = pageInfo[normPage(page)]?.first.orEmpty()
             for (fr in sc.frames.take(8)) {
-                if (!framesRead.add(normPage(page) + "|" + fr)) continue
-                val h = try { withTimeoutOrNull(12_000) { PageResolver.fetch(fr, page) } } catch (e: Exception) { if (e is CancellationException) throw e; null } ?: continue
+                val fk = normPage(page) + "|" + fr
+                if (!mem.frameStart(fk)) continue
+                val h = try { withTimeoutOrNull(12_000) { PageResolver.fetch(fr, page) } } catch (e: Exception) { mem.frameDone(fk, false); if (e is CancellationException) throw e; null }
+                // só conta como lido se a busca deu certo: iframe que falhou (prazo/rede) é relido na próxima leitura
+                mem.frameDone(fk, h != null)
+                if (h == null) continue
                 val vs = try { PageVideos.scanFrame(fr, h, page, title) } catch (e: Exception) { if (e is CancellationException) throw e; emptyList() }
                 if (vs.isEmpty()) continue
                 BrowserDiag.inc("html: vídeos em iframe", vs.size)
@@ -485,12 +492,12 @@ object BrowserDetect {
             // e só se a página ficasse vazia). Agora procura a versão maior; se não houver, entra na lista DESMARCADO com
             // o aviso (dá para baixar mesmo assim). Cada vídeo da página vira o seu item.
             val ck = MediaIdentity.canonicalMedia(f.url)
-            if (!boosted.add(ck)) return
+            if (!mem.boostOnce(ck)) return
             scope.launch {
                 val nf = try { kotlinx.coroutines.withTimeoutOrNull(25_000) { QualityBoost.better(f, seenFor(f)) } } catch (e: Exception) { if (e is CancellationException) throw e; null }
                 withContext(Dispatchers.Main) {
                     if (nf != null && nf.url != f.url && (nf.quality == 0 || nf.quality >= minH)) {
-                        boosted.add(MediaIdentity.canonicalMedia(nf.url))
+                        mem.markBoosted(MediaIdentity.canonicalMedia(nf.url))
                         Trail.add(listOf(f.url, nf.url, f.page), "qualidade máxima", "o player pediu ${f.quality}p; achei ${if (nf.quality > 0) "${nf.quality}p" else "a lista principal"} e troquei")
                         publish(nf.copy(title = f.title, extra = f.extra), ks)
                     } else {
@@ -504,7 +511,7 @@ object BrowserDetect {
             return
         }
         // qualidade máxima: o player começa baixo (360p); procura a lista principal / versão 1080 e troca este item por ela
-        if ((f.kind == Kind.HLS || f.kind == Kind.DIRECT) && boosted.add(MediaIdentity.canonicalMedia(f.url))) scope.launch {
+        if ((f.kind == Kind.HLS || f.kind == Kind.DIRECT) && mem.boostOnce(MediaIdentity.canonicalMedia(f.url))) scope.launch {
             try {
                 val nf = kotlinx.coroutines.withTimeoutOrNull(25_000) { QualityBoost.better(f, seenFor(f)) }
                 if (nf == null && f.kind == Kind.HLS && f.quality == 0) {
@@ -512,7 +519,7 @@ object BrowserDetect {
                     QualityBoost.maxHeightOf(f)?.let { h -> withContext(Dispatchers.Main) { publish(f.copy(quality = h), ks) } }
                 }
                 if (nf != null && nf.url != f.url) {
-                    boosted.add(MediaIdentity.canonicalMedia(nf.url))
+                    mem.markBoosted(MediaIdentity.canonicalMedia(nf.url))
                     Trail.add(listOf(f.url, nf.url, f.page), "qualidade máxima", "o player pediu ${if (f.quality > 0) "${f.quality}p" else "uma qualidade só"}; achei ${if (nf.kind == Kind.HLS && Extract.isHls(nf.url) && nf.quality > 0) "a lista principal (até ${nf.quality}p)" else "${nf.quality}p"} e troquei")
                     withContext(Dispatchers.Main) { publish(nf.copy(title = f.title, extra = f.extra), ks) }
                 }

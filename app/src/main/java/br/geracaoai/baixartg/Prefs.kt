@@ -23,7 +23,15 @@ object Prefs {
     var visualDedupe: Boolean get() = p.getBoolean("visual_dedupe2", false); set(v) = p.edit().putBoolean("visual_dedupe2", v).apply()
     /** Só envia vídeo com pelo menos esta resolução (lado menor). 0 = qualquer. Padrão: 720p. */
     /** Qualidade mínima (0 = nenhuma). Antes era 720 por padrão e vídeo menor era pulado depois de baixar ("acha mas não baixa"). */
-    var minHeight: Int get() = p.getInt("min_height2", 0); set(v) = p.edit().putInt("min_height2", v).apply()
+    var minHeight: Int
+        get() = if (p.contains("min_height2")) p.getInt("min_height2", 0)
+            else migrateMinHeight(if (p.contains("min_height")) p.getInt("min_height", 720) else null).also { p.edit().putInt("min_height2", it).apply() }
+        set(v) = p.edit().putInt("min_height2", v).apply()
+    /**
+     * Valor da versão antiga ("min_height", padrão 720): 720 era o padrão (ou o próprio botão "720p"), vira 0 (sem mínimo);
+     * outro valor escolhido pelo usuário continua valendo. Sem valor antigo: 0.
+     */
+    fun migrateMinHeight(old: Int?): Int = if (old == null || old == 720) 0 else old
     var replaceHigher: Boolean get() = p.getBoolean("replace_higher", false); set(v) = p.edit().putBoolean("replace_higher", v).apply()
     var sendCaption: Boolean get() = p.getBoolean("send_caption", false); set(v) = p.edit().putBoolean("send_caption", v).apply()
     var pipelineMigrated: Boolean get() = p.getBoolean("pipe_migrated", false); set(v) = p.edit().putBoolean("pipe_migrated", v).apply()
