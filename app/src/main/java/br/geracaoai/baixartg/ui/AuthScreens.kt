@@ -94,6 +94,23 @@ fun LoginScreen(state: TdApi.AuthorizationState?) {
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword), modifier = Modifier.fillMaxWidth())
                 Spacer(Modifier.height(16.dp))
                 Button({ go(TdApi.CheckAuthenticationCode(input)) }, enabled = !busy && input.length >= 5, modifier = Modifier.fillMaxWidth().height(52.dp)) { Text("Entrar") }
+                // número digitado errado: sem isto não havia como voltar (LogOut antes do login volta para o número)
+                TextButton({ go(TdApi.LogOut()) }, enabled = !busy) { Text("Trocar número") }
+            }
+            // o Telegram pode pedir um e-mail de login (contas novas / sem SMS): sem estas telas o app ficava girando em "Conectando"
+            is TdApi.AuthorizationStateWaitEmailAddress -> AuthFrame(Icons.Rounded.Email, "E-mail de login", "O Telegram pede um e-mail para enviar os códigos de login desta conta.") {
+                OutlinedTextField(input, { input = it.trim() }, label = { Text("E-mail") }, singleLine = true, isError = err != null, supportingText = { err?.let { Text(it) } },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email), modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(16.dp))
+                Button({ go(TdApi.SetAuthenticationEmailAddress(input)) }, enabled = !busy && input.contains('@') && input.length > 4, modifier = Modifier.fillMaxWidth().height(52.dp)) { Text("Continuar") }
+                TextButton({ go(TdApi.LogOut()) }, enabled = !busy) { Text("Trocar número") }
+            }
+            is TdApi.AuthorizationStateWaitEmailCode -> AuthFrame(Icons.Rounded.Email, "Código do e-mail", "Digite o código enviado para " + (state.codeInfo?.emailAddressPattern?.takeIf { it.isNotBlank() } ?: "o seu e-mail") + ".") {
+                OutlinedTextField(input, { input = it.trim() }, label = { Text("Código") }, singleLine = true, isError = err != null, supportingText = { err?.let { Text(it) } },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword), modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(16.dp))
+                Button({ go(TdApi.CheckAuthenticationEmailCode(TdApi.EmailAddressAuthenticationCode(input))) }, enabled = !busy && input.length >= 4, modifier = Modifier.fillMaxWidth().height(52.dp)) { Text("Entrar") }
+                TextButton({ go(TdApi.LogOut()) }, enabled = !busy) { Text("Trocar número") }
             }
             is TdApi.AuthorizationStateWaitPassword -> AuthFrame(Icons.Rounded.Lock, "Verificação em duas etapas", "Digite sua senha do Telegram." + (state.passwordHint.takeIf { it.isNotBlank() }?.let { "\nDica: $it" } ?: "")) {
                 OutlinedTextField(input, { input = it }, label = { Text("Senha") }, singleLine = true, isError = err != null, supportingText = { err?.let { Text(it) } },

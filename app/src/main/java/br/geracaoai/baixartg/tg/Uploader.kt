@@ -10,6 +10,9 @@ import java.io.FileOutputStream
 
 object Uploader {
     @Volatile private var saved: Long = 0
+    /** Saiu da conta: esquece o chat. Sem isto, ao entrar com outra conta os envios (e o "Limpar repetidos")
+     *  iam para o chat privado com a conta ANTIGA, e não para as Mensagens Salvas da conta nova. */
+    fun forgetChat() { saved = 0 }
     suspend fun savedChat(): Long {
         if (saved != 0L) return saved
         val me = Td.send(TdApi.GetMe()); saved = Td.send(TdApi.CreatePrivateChat(me.id, false)).id; return saved

@@ -41,6 +41,7 @@ object Td {
             is TdApi.UpdateAuthorizationState -> {
                 val s = o.authorizationState
                 auth.value = s
+                if (s !is TdApi.AuthorizationStateReady) Uploader.forgetChat()
                 if (s is TdApi.AuthorizationStateWaitTdlibParameters) sendParams()
                 if (s is TdApi.AuthorizationStateClosed) { client = null; init(app) }
             }
@@ -68,7 +69,8 @@ object Td {
             systemLanguageCode = "pt-BR"; deviceModel = Build.MODEL ?: "Android"
             systemVersion = Build.VERSION.RELEASE ?: ""; applicationVersion = "BaixarProTelegram 1.0"
         }
-        c.send(p) { r -> if (r is TdApi.Error) Prefs.lastError = r.message }
+        // erro antigo não pode ficar na tela de "Conectando" depois que os parâmetros forem aceitos
+        c.send(p) { r -> Prefs.lastError = if (r is TdApi.Error) r.message else "" }
     }
 
     @Suppress("UNCHECKED_CAST")
