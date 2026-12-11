@@ -181,7 +181,7 @@ object Jobs {
                     flush()
                 }
                 // tamanho em segundo plano, depois da lista já aparecer
-            } catch (e: CancellationException) { stopped = true; flush(); status.value = "Busca parada. ${items.value.size} itens encontrados até agora."
+            } catch (e: CancellationException) { stopped = true; stopping.value = false; flush(); status.value = "Busca parada. ${items.value.size} itens encontrados até agora."
             } catch (e: Exception) { flush(); errors += e.message ?: "Erro na busca" }
             // "Fotos também": fotos de verdade das páginas, numa seção separada (não mexe nos vídeos)
             if (!stopped && Prefs.photos) try {
@@ -239,8 +239,11 @@ object Jobs {
                 else -> via + "$total $midia encontrado(s)" + (if (urls.size > 1) " em ${urls.size} links." else " nesta página.")
             }
             }
-            if (!stopped && autoAfter && items.value.any { it.sel }) { job = null; startTransfer() }
-            else {
+            if (!stopped && autoAfter && items.value.any { it.sel }) {
+                job = null; startTransfer()
+                // nada para enviar (tudo repetido/já enviado): não deixa a tela presa em "Procurando…"
+                if (phase.value == Phase.CRAWLING) phase.value = Phase.LIST
+            } else {
                 phase.value = Phase.LIST
                 if (!stopped && (m != Mode.SITE || items.value.size <= 300)) scope.launch { fetchSizes() }
             }
