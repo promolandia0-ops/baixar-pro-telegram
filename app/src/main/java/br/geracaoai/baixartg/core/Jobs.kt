@@ -58,8 +58,6 @@ object Jobs {
         .map { if (it.startsWith("http", true) || it.startsWith("mega:", true)) it else "https://$it" }
         .filter { Mega.looksLikeMega(it) || Mega.isMegaLink(it) || Extract.abs(it, it) != null }.distinct()
 
-    fun startCrawl(url: String) = startScan(listOf(url), Mode.SITE, false)
-
     /** Só roda quando o usuário toca no botão (nunca ao digitar). name = filtro por título/nome do vídeo. */
     fun startScan(urls0: List<String>, m: Mode, auto: Boolean, name: String = "") {
         if (job?.isActive == true) return
@@ -263,13 +261,6 @@ object Jobs {
     private fun queueKeys(t: Item): Set<String> = (sendKeys(t.f, t.xkeys) + MediaIdentity.keys(t.f)).toHashSet()
     fun alreadySent(f: Found, x: List<String> = emptyList()) = Sent.anySent(sendKeys(f, x)) || Sent.hasCanonical(f)
     private val busyStates = setOf(St.DOWN, St.READY, St.UP)
-    /** Já está na fila/enviando/enviado (qualquer lista). */
-    fun isQueuedOrSent(f: Found, x: List<String> = emptyList()): Boolean {
-        if (alreadySent(f, x)) return true
-        val k = (sendKeys(f, x) + MediaIdentity.keys(f)).toHashSet()
-        val running = job?.isActive == true
-        return items.value.any { (it.st in busyStates || it.st == St.DONE || it.sent || (running && it.st == St.WAIT)) && queueKeys(it).any { q -> q in k } }
-    }
     @Volatile private var lastEnqueueAt = 0L
 
     /**
@@ -315,10 +306,6 @@ object Jobs {
         if (start && startIds.isNotEmpty()) startTransfer(startIds)
         return startIds.size
     }
-
-    /** Itens vindos de fora da varredura (MEGA): entram na lista com o tamanho já conhecido. */
-    fun addExternal(list: List<Pair<Found, Long>>, start: Boolean): Boolean =
-        enqueue(list.map { Triple(it.first, it.second, emptyList()) }, start) >= 0
 
     /** Reenvia um vídeo do histórico (baixa de novo do site e manda pro Telegram). */
     fun resend(f: Found): Boolean {
@@ -538,12 +525,10 @@ object Jobs {
 
     @Volatile var onCleared: (() -> Unit)? = null
     private fun notifyCleared() { try { onCleared?.invoke() } catch (_: Throwable) {} }
-    fun clearHistory() { Sent.clear(); VisualHash.clear(); Prefs.synced = false; items.update { l -> l.map { if (it.sent) it.copy(sent = false) else it } }; notifyCleared(); syncStatus.value = "Histórico apagado." }
     /** Apaga só a lista visível do Histórico (os envios feitos). A memória de “já enviado” continua. */
     fun clearHistoryList() { History.clear(); notifyCleared(); syncStatus.value = "Lista do histórico apagada." }
     /** Apaga a memória de “já enviado”: os itens voltam a poder ser baixados no navegador. */
     fun clearSentMemory() { Sent.clear(); VisualHash.clear(); Prefs.synced = false; items.update { l -> l.map { if (it.sent) it.copy(sent = false) else it } }; notifyCleared(); syncStatus.value = "Memória de já enviado apagada." }
 
     fun stop() { stopping.value = true; job?.cancel() }
-    val busy get() = job?.isActive == true
 }

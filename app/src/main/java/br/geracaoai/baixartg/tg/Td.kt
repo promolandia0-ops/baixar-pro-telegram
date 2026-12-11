@@ -88,9 +88,6 @@ object Td {
         try { return d.await() } finally { sends.remove(tempId) }
     }
 
-    /** Mensagens que ainda estão sendo enviadas (id temporário). */
-    fun pendingSends(): List<Long> = sends.keys.toList()
-
     suspend fun awaitReady(timeoutMs: Long = 30_000): Boolean =
         withTimeoutOrNull(timeoutMs) { auth.first { it is TdApi.AuthorizationStateReady } } != null
 
