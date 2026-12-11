@@ -231,7 +231,9 @@ class MagnetService : Service() {
     override fun onBind(i: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForeground(ID, notif("Começando…", 0), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        // recusado (ex.: iniciado com o app em segundo plano) derrubava o app; agora só registra e para o serviço
+        try { startForeground(ID, notif("Começando…", 0), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC) }
+        catch (e: Exception) { CrashLog.write("torrent: startForeground recusado", e); stopSelf(); return START_NOT_STICKY }
         if (wl == null) wl = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "baixartg:magnet").apply { setReferenceCounted(false); acquire(12 * 3600_000L) }
         @Suppress("DEPRECATION")
         if (wifi == null) wifi = runCatching { (applicationContext.getSystemService(WIFI_SERVICE) as WifiManager).createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "baixartg:magnet").apply { setReferenceCounted(false); acquire() } }.getOrNull()
@@ -250,7 +252,7 @@ class MagnetService : Service() {
     }
 
     private fun notif(t: String, p: Int): Notification {
-        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java).putExtra("tab", "queue"), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         return Notification.Builder(this, WorkService.CHANNEL).setSmallIcon(R.drawable.ic_stat).setContentTitle("Torrent (magnet)")
             .setContentText(t).setOngoing(true).setOnlyAlertOnce(true).setContentIntent(open).setProgress(100, p, p == 0).build()
     }
