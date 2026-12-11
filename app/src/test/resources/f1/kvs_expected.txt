@@ -1,0 +1,2 @@
+https://kvs.example.com/get_file/1/9f8e7d6c5b4a39281706f5e4d3c2b1a0/12000/12345/12345.mp4/
+https://kvs.example.com/get_file/1/9f8e7d6c5b4a39281706f5e4d3c2b1a0/12000/12345/12345_720p.mp4/
