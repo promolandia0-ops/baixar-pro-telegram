@@ -10,6 +10,9 @@ import br.geracaoai.baixartg.R
 import br.geracaoai.baixartg.ui.MainActivity
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.onEach
 
 /** Mantém o app vivo (tela apagada) enquanto busca/baixa/envia. Notificação com botão Parar. */
 class WorkService : Service() {
@@ -24,7 +27,11 @@ class WorkService : Service() {
         if (wl == null) wl = (getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "baixartg:work").apply { acquire(6 * 60 * 60 * 1000L) }
         scope.coroutineContext.cancelChildren()
         scope.launch {
-            combine(Jobs.phase, Jobs.crawl, Jobs.items, Jobs.status) { ph, c, it, st -> arrayOf(ph, c, it, st) }.collect { a ->
+            // no máximo ~1 atualização por segundo, fora da thread da tela: cada % de cada download emitia aqui e
+            // o Android descarta notificações em excesso (e a contagem da lista rodava na thread principal)
+            combine(Jobs.phase, Jobs.crawl, Jobs.items, Jobs.status) { ph, c, it, st -> arrayOf(ph, c, it, st) }
+                .conflate().onEach { a -> if ((a[0] as Phase).let { it == Phase.CRAWLING || it == Phase.RUNNING }) delay(1_000) }
+                .flowOn(Dispatchers.Default).collect { a ->
                 val ph = a[0] as Phase
                 if (ph != Phase.CRAWLING && ph != Phase.RUNNING) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(); return@collect }
                 val nm = getSystemService(NotificationManager::class.java)
