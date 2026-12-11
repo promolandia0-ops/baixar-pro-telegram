@@ -431,9 +431,18 @@ object Jobs {
         try {
             set(t.id) { it.copy(st = St.DOWN, prog = 0f, msg = "") }
             var lastT = System.currentTimeMillis(); var lastB = 0L; var spd = 0L
-            file = Downloader.download(t.f, File(app.cacheDir, "dl"), Prefs.server, Prefs.quality) { got, tot ->
+            val onProg: (Long, Long) -> Unit = { got, tot ->
                 val now = System.currentTimeMillis(); if (now - lastT >= 1000) { spd = (got - lastB) * 1000 / (now - lastT); lastT = now; lastB = got }
                 set(t.id) { it.copy(bytes = got, total = tot, prog = if (tot > 0) got.toFloat() / tot else 0f, speed = spd) }
+            }
+            file = try { Downloader.download(t.f, File(app.cacheDir, "dl"), Prefs.server, Prefs.quality, progress = onProg) } catch (e: DlException) {
+                // link vencido (403/410/página no lugar do vídeo): reabre a página, pega link novo do MESMO vídeo e tenta 1 vez
+                if (!e.expired || e.permanent || t.f.kind == Kind.PHOTO || !t.f.page.startsWith("http", true) || Extract.isVideoUrl(t.f.page)) throw e
+                set(t.id) { it.copy(msg = "Link expirado: reabrindo a página para pegar link novo…") }
+                val nf = withTimeoutOrNull(60_000) { PageResolver.resolveFull(t.f.page, t.f.title, t.f.extra) }
+                if (nf == null || nf.url == t.f.url || !(MediaIdentity.same(nf, t.f) || t.f.kind == Kind.SERVER)) throw e
+                set(t.id) { it.copy(msg = "") }
+                Downloader.download(nf, File(app.cacheDir, "dl"), Prefs.server, Prefs.quality, progress = onProg)
             }
             if (Downloader.isHlsOutput(file)) {
                 set(t.id) { it.copy(msg = "Convertendo para MP4 (sem perder qualidade)…") }
@@ -444,7 +453,7 @@ object Jobs {
                 }
             }
             val size = file!!.length()
-            if (size > 2000L * 1024 * 1024 && !Td.isPremium.value) throw DlException("Maior que 2 GB (limite do Telegram)")
+            if (size > 2000L * 1024 * 1024 && !Td.isPremium.value) throw DlException("Vídeo de ${size / (1024 * 1024)} MB: maior que o limite do Telegram (2000 MB)", permanent = true)
             if (t.f.kind == Kind.PHOTO) {
                 val o = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 android.graphics.BitmapFactory.decodeFile(file.absolutePath, o)
@@ -460,7 +469,7 @@ object Jobs {
             set(t.id) { it.copy(st = St.READY, prog = 1f, bytes = size, total = size, msg = "") }
             return file
         } catch (e: CancellationException) { file?.delete(); set(t.id) { it.copy(st = St.STOPPED, msg = "Parado") }; throw e
-        } catch (e: Exception) { file?.delete(); set(t.id) { it.copy(st = St.ERR, msg = e.message?.take(160) ?: "Erro") }; return null }
+        } catch (e: Exception) { file?.delete(); set(t.id) { it.copy(st = St.ERR, msg = Pipeline.explain(e).take(200)) }; return null }
     }
 
     private suspend fun uploadOne(t: Item, file: File): Boolean {

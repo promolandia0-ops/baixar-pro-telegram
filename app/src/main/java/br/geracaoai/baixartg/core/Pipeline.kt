@@ -24,6 +24,8 @@ object Pipeline {
         val id: Long, val page: String, val title: String, val extra: String, val keys: List<String>,
         val f: Found?, val st: PS, val msg: String = "", val prog: Float = 0f, val photo: Boolean = false,
         val speed: Long = 0, val stalls: Int = 0, val force: Boolean = false, val tried: String = "",
+        /** Pegar link novo (reabrir a página) antes de baixar: nova tentativa depois de falha. Não é gravado. */
+        val refresh: Boolean = false,
     )
 
     val items = MutableStateFlow<List<PItem>>(emptyList())
@@ -53,6 +55,8 @@ object Pipeline {
 
     fun init(c: Context) {
         app = c.applicationContext
+        // limite do Telegram conferido antes de baixar (quando o servidor diz o tamanho)
+        Downloader.sizeLimit = { if (Td.isPremium.value) 4000L * 1024 * 1024 else 2000L * 1024 * 1024 }
         VisualHash.init(app)
         file = File(app.filesDir, "send_queue.json")
         load()
@@ -212,6 +216,7 @@ object Pipeline {
         gone.forEach { releaseQueue(it) }
         paused.value = false; saveAsync(); notifyCleared()
     }
+    /** Mantém o pedido de link novo (refresh) marcado quando a falha foi link vencido. */
     fun retry(id: Long) { userCancel.remove(id); upd(id) { it.copy(st = if (it.f != null) PS.READY else PS.WAIT, msg = "", prog = 0f, tried = "") }; start() }
     fun retryFailed() { synchronized(lock) { items.value = items.value.map { if (it.st == PS.FAIL || it.st == PS.ANALYZE || it.st == PS.ANALYZING) { userCancel.remove(it.id); it.copy(st = if (it.f != null) PS.READY else PS.WAIT, msg = "", tried = "") } else it } }; save(); start() }
     /** Item pulado como repetido: baixa e envia mesmo assim, ignorando a checagem de repetido só para este item. */
@@ -636,15 +641,56 @@ object Pipeline {
         }
     }
 
-    private fun markFailed(t: PItem, ks: Set<String>, msg: String) {
+    private fun markFailed(t: PItem, ks: Set<String>, msg: String, permanent: Boolean = false, expired: Boolean = false) {
         Trail.add(listOf(t.f?.url, t.page), "fila: falhou", msg)
         if (ks.isNotEmpty()) synchronized(claimed) { claimed.removeAll(ks) }
         var toRelease: PItem? = null
         upd(t.id) { cur ->
             if (cur.st == PS.CANCEL || cur.id in userCancel) cur
-            else cur.copy(st = PS.FAIL, msg = msg.take(180), prog = 0f, speed = 0, stalls = cur.stalls + 1).also { toRelease = it }
+            else cur.copy(st = PS.FAIL, msg = msg.take(240), prog = 0f, speed = 0, stalls = cur.stalls + 1, refresh = expired).also { toRelease = it }
         }
-        toRelease?.let { releaseQueue(it); autoRetry(it) }
+        toRelease?.let { releaseQueue(it); if (!permanent) autoRetry(it, expired) }
+    }
+
+    private fun Boolean?.orFalse() = this ?: false
+
+    /** Limite para chegar o PRIMEIRO byte em cada etapa (0 = sem limite: o navegador pode esperar vaga). */
+    internal fun firstByteLimit(step: String): Long = when (step) {
+        "navegador" -> 0L
+        "server" -> 240_000L          // Render acordando + yt-dlp
+        else -> 120_000L
+    }
+
+    /** Roda [block]; se em [limitMs] não chegar nenhum byte ([gotByte]), desiste com motivo claro. */
+    internal suspend fun <T> firstByteWatch(limitMs: Long, gotByte: () -> Boolean, block: suspend () -> T): T = coroutineScope {
+        val timedOut = java.util.concurrent.atomic.AtomicBoolean(false)
+        val work = async { block() }
+        val watch = launch {
+            val t0 = System.currentTimeMillis()
+            while (work.isActive) {
+                delay(minOf(1_000L, limitMs))
+                if (!gotByte() && System.currentTimeMillis() - t0 >= limitMs) { timedOut.set(true); work.cancel(); break }
+            }
+        }
+        try { work.await() } catch (e: CancellationException) {
+            if (timedOut.get()) { currentCoroutineContext().ensureActive(); throw DlException("Sem resposta do servidor do vídeo em ${limitMs / 1000} s") }
+            throw e
+        } finally { watch.cancel() }
+    }
+
+    /** Motivo da falha em português claro (o que aparece no item da fila). */
+    fun explain(e: Throwable?): String {
+        if (e == null) return "Erro ao baixar"
+        val m = e.message?.trim().orEmpty()
+        return when {
+            e is DlException -> m.ifBlank { "Erro ao baixar" }
+            e is java.net.UnknownHostException -> "Sem internet ou endereço do vídeo não existe (${m.take(60)})"
+            e is java.net.SocketTimeoutException -> "O servidor do vídeo parou de responder (tempo esgotado)"
+            e is java.net.ConnectException -> "Não consegui conectar ao servidor do vídeo"
+            e is javax.net.ssl.SSLException -> "Erro de conexão segura (SSL) com o servidor do vídeo"
+            e is java.io.IOException -> "Conexão caiu: ${m.ifBlank { e.javaClass.simpleName }}"
+            else -> "${e.javaClass.simpleName}: ${m.ifBlank { "erro inesperado" }}"
+        }.take(200)
     }
 
     /**
@@ -654,7 +700,7 @@ object Pipeline {
      * é exatamente o mesmo do botão Reenviar.
      */
     private val autoTries = java.util.concurrent.ConcurrentHashMap<Long, Int>()
-    private fun autoRetry(t: PItem) {
+    private fun autoRetry(t: PItem, expired: Boolean = false) {
         if (t.id in userCancel || t.photo) return
         val n = (autoTries[t.id] ?: 0) + 1
         if (n > 2) return
@@ -665,7 +711,7 @@ object Pipeline {
             delay(espera)
             val cur = items.value.firstOrNull { it.id == t.id } ?: return@launch
             if (cur.st != PS.FAIL || cur.id in userCancel || paused.value) return@launch
-            Trail.add(listOf(cur.f?.url, cur.page), "fila: tentando de novo sozinho", "tentativa automática $n de 2")
+            Trail.add(listOf(cur.f?.url, cur.page), "fila: tentando de novo sozinho", "tentativa automática $n de 2${if (expired) " (pegando link novo primeiro)" else ""}")
             retry(cur.id)
         }
     }
@@ -687,7 +733,7 @@ object Pipeline {
     private fun hasTried(tried: String, step: String) = tried.split(',').any { it == step }
     fun stepName(n: String) = when (n) {
         "direct" -> "link direto"; "server" -> "servidor yt-dlp"; "hls" -> "lista HLS"; "navegador" -> "gravação pelo navegador"
-        "play" -> "link capturado quando o player tocou"; "resolve" -> "reabrir a página"; else -> n
+        "play" -> "link capturado quando o player tocou"; "resolve" -> "reabrir a página"; "resolve-dl" -> "link novo da página"; else -> n
     }
 
     private suspend fun downloadOne(t: PItem, dir: File): File? {
@@ -696,10 +742,12 @@ object Pipeline {
         var file: File? = null
         var tried = t.tried
         var lastErr: Exception? = null
+        val gotByte = java.util.concurrent.atomic.AtomicBoolean(false)
         fun prog(): (Long, Long) -> Unit {
             var last = 0L; var lastB = 0L; var lastT = System.currentTimeMillis(); var spd = 0L
             return { got, tot ->
                 alive(t.id)
+                if (got > 0) gotByte.set(true)
                 val now = System.currentTimeMillis()
                 if (now - lastT >= 1000) { spd = (got - lastB) * 1000 / (now - lastT); lastB = got; lastT = now }
                 if (now - last > 700) { last = now; upd(t.id, persist = false) { it.copy(prog = if (tot > 0) got.toFloat() / tot else 0f, speed = spd, msg = fmt(got) + (if (tot > 0) " de " + fmt(tot) else "")) } }
@@ -712,7 +760,7 @@ object Pipeline {
                 src = try { withContext(Dispatchers.IO) { Remux.finish(src, Downloader.audioOf(src)) } } catch (e: Exception) { if (e is CancellationException) throw e; src }
             }
             val size = src.length()
-            if (size > 2000L * 1024 * 1024 && !Td.isPremium.value) throw DlException("Maior que 2 GB (limite do Telegram)")
+            Downloader.checkSize(size)
             if (f.kind == Kind.PHOTO) {
                 val long = Downloader.photoLongSide(src)
                 if (long in 1 until 200) throw DlException("Imagem pequena (miniatura/ícone), ignorada.")
@@ -724,6 +772,32 @@ object Pipeline {
             return src
         }
         try {
+            val resolvable = { x: Found -> x.kind != Kind.PHOTO && x.page.startsWith("http", true) && !Extract.isVideoUrl(x.page) }
+            /**
+             * Reabre a página e pega um link NOVO (link assinado/expirado). Devolve true se trocou o link.
+             * strict = só aceita se for o mesmo vídeo (o comportamento antigo, no fim de tudo, aceitava qualquer um).
+             */
+            suspend fun refresh(why: String, strict: Boolean = true): Boolean {
+                if (!resolvable(f) || hasTried(tried, "resolve")) return false
+                tried = markTried(tried, "resolve")
+                upd(t.id, persist = false) { it.copy(tried = tried, msg = "$why: reabrindo a página para pegar link novo…") }
+                val nf = try { withTimeoutOrNull(60_000) { PageResolver.resolveFull(f.page, t.title, t.extra) } } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+                Trail.add(listOf(f.url, t.page, f.page, nf?.url), "download: reabriu a página", if (nf != null) "achou link ${nf.kind} em ${Trail.host(nf.url)}${if (nf.url == f.url) " (o mesmo)" else " (novo)"}" else "não achou link novo")
+                if (nf == null || nf.kind == Kind.PHOTO || nf.url == f.url) return false
+                // página com vários vídeos: só troca se for o MESMO vídeo (link novo do mesmo arquivo); nunca baixa outro no lugar
+                val oldF = f
+                val pageBased = oldF.kind == Kind.SERVER || oldF.kind == Kind.MSE || Extract.abs(oldF.page, oldF.page) == Extract.abs(oldF.url, oldF.url)
+                if (strict && !pageBased && !MediaIdentity.same(nf, oldF)) {
+                    Trail.add(listOf(oldF.url, t.page, oldF.page, nf.url), "download: link da página é de outro vídeo", "mantive o link original")
+                    return false
+                }
+                f = nf
+                upd(t.id) { it.copy(f = nf, title = TitleFix.pick(nf.title, it.title).ifBlank { it.title }, tried = tried) }
+                return true
+            }
+            // nova tentativa depois de link vencido: pega o link novo ANTES de tentar o velho de novo
+            if (t.refresh) refresh("link tinha expirado")
+
             val steps = ArrayList<Pair<String, suspend () -> File>>()
             val canMse = f.kind != Kind.PHOTO && f.kind != Kind.MEGA && (f.page.startsWith("http", true) || f.url.startsWith("http", true))
             val mseFirst = canMse && MseCapture.shouldUseBrowserFirst(f)
@@ -735,48 +809,58 @@ object Pipeline {
             if (mseFirst) steps += "navegador" to mseStep
             val playHit = if (f.kind != Kind.PHOTO && !mseFirst) PlayCapture.bestFor(f) else null
             if (playHit != null) steps += "play" to {
-                Downloader.download(PlayCapture.toFound(f, playHit), dir, Prefs.server, 0, fast = true, prog())
+                Downloader.download(PlayCapture.toFound(f, playHit), dir, Prefs.server, 0, fast = true, serverFallback = false, progress = prog())
             }
-            if (f.kind != Kind.MSE) steps += "direct" to { Downloader.download(f, dir, Prefs.server, 0, fast = true, prog()) }
+            // a etapa "server" vem logo depois: o "direct" não pergunta ao servidor (antes perguntava 2x, minutos a mais)
+            if (f.kind != Kind.MSE) steps += "direct" to { Downloader.download(f, dir, Prefs.server, 0, fast = true, serverFallback = false, progress = prog()) }
             if (f.kind != Kind.PHOTO && f.kind != Kind.MSE && f.page.isNotBlank() && !Extract.isVideoUrl(f.page))
                 steps += "server" to { Downloader.viaServer(f.page, dir, Prefs.server, prog()) }
             if (f.kind != Kind.PHOTO && f.kind != Kind.MSE && (f.kind == Kind.DIRECT || f.url.contains(".m3u8", true) || f.url.contains(".mpd", true) || f.url.contains("video.twimg.com", true)))
                 steps += "hls" to {
                     if (f.url.contains(".m3u8", true) || f.kind == Kind.HLS) Downloader.hls(f.url, Downloader.pickReferer(f.copy(kind = Kind.HLS))?.ifBlank { null } ?: f.ref ?: f.page, dir, t.title, prog(), maxHeight = 0)
-                    else Downloader.download(f.copy(kind = Kind.HLS), dir, Prefs.server, 0, fast = true, prog())
+                    else Downloader.download(f.copy(kind = Kind.HLS), dir, Prefs.server, 0, fast = true, serverFallback = false, progress = prog())
                 }
             if (canMse && !mseFirst) steps += "navegador" to mseStep
             val tu = listOf(f.url, t.page, f.page)
             Trail.add(tu, "download: começou", "link ${f.kind} em ${Trail.host(f.url)} • origem ${Trail.host(f.ref ?: f.page).ifBlank { "nenhuma" }} • ordem: ${steps.joinToString(" → ") { it.first }}")
-            for ((name, fn) in steps) {
+            suspend fun runStep(name: String, fn: suspend () -> File): Boolean {
                 currentCoroutineContext().ensureActive()
                 tried = markTried(tried, name)
-                upd(t.id, persist = false) { it.copy(tried = tried, msg = if (f.kind == Kind.PHOTO) "baixando foto…" else "baixando ($name)…") }
-                try {
-                    file = finish(withContext(Trail.Ctx(tu)) { fn() }); lastErr = null
+                upd(t.id, persist = false) { it.copy(tried = tried, msg = if (f.kind == Kind.PHOTO) "baixando foto…" else "baixando (${stepName(name)})…") }
+                gotByte.set(false)
+                return try {
+                    // sem nenhum byte em X s: desiste desta etapa e passa para a próxima (antes ficava "baixando" por muitos minutos)
+                    val lim = firstByteLimit(name)
+                    file = finish(withContext(Trail.Ctx(tu)) { if (lim > 0) firstByteWatch(lim, { gotByte.get() }) { fn() } else fn() }); lastErr = null
                     Trail.add(tu, "download: funcionou com \"${stepName(name)}\"", "${fmt(file!!.length())} • arquivo ${Downloader.sniffFile(file!!)}")
-                    break
+                    true
                 } catch (e: CancellationException) { throw e }
-                catch (e: Exception) { lastErr = e; file?.delete(); file = null; Trail.add(tu, "download: \"${stepName(name)}\" falhou", e.message?.take(160) ?: e.javaClass.simpleName) }
+                catch (e: Exception) { lastErr = e; file?.delete(); file = null; Trail.add(tu, "download: \"${stepName(name)}\" falhou", e.message?.take(160) ?: e.javaClass.simpleName); false }
             }
-            if (file == null && f.kind != Kind.PHOTO && f.page.isNotBlank() && !Extract.isVideoUrl(f.page) && !hasTried(tried, "resolve")) {
-                tried = markTried(tried, "resolve")
-                upd(t.id, persist = false) { it.copy(tried = tried, msg = "reabrindo página…") }
-                val nf = withTimeoutOrNull(60_000) { PageResolver.resolveFull(f.page, t.title, t.extra) }
-                Trail.add(listOf(f.url, t.page, f.page, nf?.url), "download: reabriu a página", if (nf != null) "achou link novo ${nf.kind} em ${Trail.host(nf.url)}" else "não achou link novo")
-                if (nf != null) {
-                    f = nf
-                    upd(t.id) { it.copy(f = nf, title = TitleFix.pick(nf.title, it.title).ifBlank { it.title }, tried = tried) }
-                    try { file = finish(Downloader.download(nf, dir, Prefs.server, 0, fast = true, prog())) } catch (e: CancellationException) { throw e } catch (e: Exception) { lastErr = e; file?.delete(); file = null }
-                } else if (canMse && !hasTried(tried, "navegador")) {
-                    tried = markTried(tried, "navegador")
-                    upd(t.id, persist = false) { it.copy(tried = tried, msg = "baixando pelo navegador…") }
-                    try { file = finish(mseStep()) } catch (e: CancellationException) { throw e } catch (e: Exception) { lastErr = e; file?.delete(); file = null }
+            var i = 0
+            while (i < steps.size && file == null) {
+                val (name, fn) = steps[i++]
+                if (runStep(name, fn)) break
+                val le = lastErr
+                if (le is DlException && le.permanent) break   // DRM / maior que o limite: nenhuma outra etapa resolve
+                // link vencido (403/410/página no lugar do vídeo): reabre a página JÁ, antes das etapas lentas
+                if (le is DlException && le.expired && name != "navegador" && refresh("link expirado (${if (le.code > 0) "HTTP ${le.code}" else "recusado"})")) {
+                    val nf = f
+                    if (runStep("resolve-dl", { Downloader.download(nf, dir, Prefs.server, 0, fast = true, serverFallback = false, progress = prog()) })) break
                 }
             }
+            if (file == null && !(lastErr as? DlException)?.permanent.orFalse() && refresh("nenhuma etapa funcionou", strict = false)) {
+                val nf = f
+                runStep("resolve-dl") { Downloader.download(nf, dir, Prefs.server, 0, fast = true, progress = prog()) }
+            }
+            if (file == null && canMse && !hasTried(tried, "navegador") && !(lastErr as? DlException)?.permanent.orFalse()) {
+                runStep("navegador", mseStep)
+            }
             if (file == null) {
-                val msg = (lastErr?.message?.take(160) ?: "Erro ao baixar") + ". Toque em Reenviar."
-                markFailed(t, emptySet(), msg)
+                val le = lastErr
+                val msg = explain(le) + " • tentei: " + tried.split(',').filter { it.isNotBlank() }.joinToString(", ") { stepName(it) } +
+                    if (le is DlException && le.permanent) "" else ". Toque em Reenviar."
+                markFailed(t, emptySet(), msg, permanent = le is DlException && le.permanent, expired = le is DlException && le.expired)
                 return null
             }
             if (f.kind == Kind.PHOTO && Downloader.photoLongSide(file!!) in 200 until 400)
@@ -787,7 +871,7 @@ object Pipeline {
         } catch (e: CancellationException) { file?.delete(); throw e
         } catch (e: Exception) {
             file?.delete()
-            markFailed(t, emptySet(), (e.message?.take(160) ?: "Erro ao baixar") + ". Toque em Reenviar.")
+            markFailed(t, emptySet(), explain(e) + if (e is DlException && e.permanent) "" else ". Toque em Reenviar.", permanent = e is DlException && e.permanent)
             return null
         }
     }

@@ -808,22 +808,30 @@ object MseDownloader {
             try { return block() }
             catch (e: Exception) {
                 if (e is CancellationException) throw e
+                if (e is DlException && e.permanent) throw e
                 last = e; delay(800L * (it + 1))
             }
         }
         throw last!!
     }
 
+    /** Pedaço; com [range] e servidor que ignora Range (200 com tudo), recorta a parte pedida em vez de gravar o arquivo todo. */
     private suspend fun fetchBytes(url: String, headers: Map<String, String>, referer: String?, range: String? = null): ByteArray =
         Net.http.newCall(buildRequest(url, headers, referer, range)).await().use { r ->
-            if (!r.isSuccessful) throw DlException("HTTP ${r.code} ao baixar segmento")
-            r.body?.bytes() ?: ByteArray(0)
+            if (!r.isSuccessful) throw DlException.http(r.code, "pedaço do vídeo (DASH)")
+            val b = r.body?.bytes() ?: ByteArray(0)
+            if (range.isNullOrBlank() || r.code == 206) return@use b
+            val m = Regex("""(\d+)-(\d*)""").find(range.removePrefix("bytes=")) ?: return@use b
+            val st = m.groupValues[1].toLong(); val en = m.groupValues[2].toLongOrNull() ?: (b.size - 1L)
+            if (b.size.toLong() > en && st <= en) b.copyOfRange(st.toInt(), en.toInt() + 1)
+            else throw DlException("Servidor não aceitou pedir só uma parte do vídeo (HTTP ${r.code})")
         }
 
-    private suspend fun fetchText(url: String, headers: Map<String, String>, referer: String?): String =
+    /** Manifest + endereço final (depois de redirecionamentos), base para os endereços relativos. */
+    private suspend fun fetchTextAt(url: String, headers: Map<String, String>, referer: String?): Pair<String, String> =
         Net.http.newCall(buildRequest(url, headers, referer)).await().use { r ->
-            if (!r.isSuccessful) throw DlException("HTTP ${r.code} no manifest")
-            r.body?.string().orEmpty()
+            if (!r.isSuccessful) throw DlException.http(r.code, "manifest DASH")
+            r.request.url.toString() to r.body?.string().orEmpty()
         }
 
     suspend fun downloadDash(
@@ -836,8 +844,9 @@ object MseDownloader {
         progress: (Long, Long) -> Unit,
         muxFn: (File, File?, File) -> File = { v, a, o -> Remux.muxTracks(v, a, o) },
     ): File = coroutineScope {
-        val xml = retry { fetchText(mpdReq.url, mpdReq.headers, referer) }
-        val plan = DashParser.parse(mpdReq.url, xml, maxHeight)
+        val (mpdUrl, xml) = retry { fetchTextAt(mpdReq.url, mpdReq.headers, referer) }
+        if (xml.trimStart().let { it.startsWith("<!DOCTYPE html", true) || it.startsWith("<html", true) }) throw DlException("O manifest DASH veio como página (link expirado ou bloqueado)", expired = true)
+        val plan = DashParser.parse(mpdUrl, xml, maxHeight)
         if (plan.videoSegments.isEmpty() && plan.videoInit == null && plan.audioSegments.isEmpty()) {
             throw DlException("Manifest DASH sem faixas de vídeo")
         }
