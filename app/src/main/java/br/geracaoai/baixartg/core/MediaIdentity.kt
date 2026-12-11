@@ -88,7 +88,8 @@ object MediaIdentity {
         if (length > 0) s += (length / 1024).coerceAtMost(500_000)
         when (f.kind) {
             Kind.HLS, Kind.SERVER -> s += 1_000
-            Kind.DIRECT -> s += 100
+            // mesma qualidade em MP4 e WebM/OGG: fica o MP4 (toca em qualquer lugar e no Telegram)
+            Kind.DIRECT -> s += if (f.url.substringBefore('#').substringBefore('?').trimEnd('/').endsWith(".mp4", true)) 150 else 100
             else -> {}
         }
         return s
@@ -117,7 +118,8 @@ object MediaIdentity {
             val raw = URI(url.trim().substringBefore('#')).rawPath ?: url
             try { URLDecoder.decode(raw, "UTF-8") } catch (_: Exception) { raw }
         } catch (_: Exception) { url.substringBefore('?').substringBefore('#') }
-        val file = path.substringAfterLast('/').substringBefore('?')
+        // "…/12345_720p.mp4/" (KVS e outros terminam com barra): o nome é o último pedaço não vazio
+        val file = path.trimEnd('/').substringAfterLast('/').substringBefore('?')
         val noExt = file.replace(RX_MEDIAIDENTITY_1, "")
         return stripQuality(noExt).trim('-', '_', '.').lowercase()
     }

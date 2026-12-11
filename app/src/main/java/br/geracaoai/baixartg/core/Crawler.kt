@@ -96,6 +96,13 @@ object Extract {
         """/(?:watch|video|videos|v|embed|player|clip|filme|episodio|episodios|watchvideo)(?:/|$|\.)""",
         RegexOption.IGNORE_CASE,
     )
+    /** Links escondidos em base64 no código (a página decodifica com atob() e só então monta o player/JSON-LD). */
+    private val B64_LITERAL = Regex("""["'`]([A-Za-z0-9+/_-]{40,}={0,2})["'`]""")
+    private val B64_HINT = Regex("""(?i)\.(mp4|m3u8|webm|mpd|mov|m4v|mkv)\b|contentUrl|https?:\\?/\\?/""")
+    /** Link de mídia sem "http:" (//cdn…/a.mp4) entre aspas, comum em configs de player. */
+    private val PROTO_REL_MEDIA = Regex("""['"](//[\w.-]+\.[a-z]{2,}/[^'"\s<>]+?\.(?:mp4|webm|m3u8|mpd|mov|m4v|mkv)(?:\?[^'"\s<>]*)?)['"]""", RegexOption.IGNORE_CASE)
+    /** JW Player na nuvem: o player recebe só o ID da mídia; a lista HLS com todas as qualidades fica em /manifests/ID.m3u8. */
+    private val JW_MEDIA = Regex("""(?:cdn\.jwplayer\.com|content\.jwplatform\.com)/(?:v2/media|feeds|players|previews|v2/playlists)/([A-Za-z0-9]{8})(?=[^A-Za-z0-9]|$)""", RegexOption.IGNORE_CASE)
     private val LD_VIDEO = Regex(""""(?:contentUrl|embedUrl)"\s*:\s*"([^"]+)"""", RegexOption.IGNORE_CASE)
     private val LD_THUMB = Regex(""""(?:thumbnailUrl|thumbnail)"\s*:\s*"([^"]+)"""", RegexOption.IGNORE_CASE)
     private val SNIFF_PATH = Regex(
@@ -242,6 +249,22 @@ object Extract {
         return fileName(url).ifBlank { "arquivo" }.take(150)
     }
 
+    /** "type"/"mimeType" de <source> ou de config de player → tipo de mídia (null = não é vídeo/stream). */
+    fun typeKind(type: String): Kind? {
+        val t = type.lowercase().substringBefore(';').trim()
+        return when {
+            t.contains("mpegurl") || t == "hls" || t == "m3u8" -> Kind.HLS
+            t.contains("dash") || t == "mpd" -> Kind.SERVER
+            t.startsWith("video/") || t == "mp4" || t == "webm" -> Kind.DIRECT
+            else -> null
+        }
+    }
+    /** {"type":"application/x-mpegURL","src":"…"} ou {"src":"…","type":"…"} (ordem livre, chaves com ou sem aspas). */
+    private val TYPED_SRC = Regex(
+        """["']?(?:type|mimeType)["']?\s*:\s*["']((?:application|video)/[\w.+-]+|hls|dash)["']\s*,\s*["']?(?:src|file|url)["']?\s*:\s*["']([^"'\s]+)["']""" +
+        """|["']?(?:src|file|url)["']?\s*:\s*["']([^"'\s]+)["']\s*,\s*["']?(?:type|mimeType)["']?\s*:\s*["']((?:application|video)/[\w.+-]+|hls|dash)["']""",
+        RegexOption.IGNORE_CASE)
+
     fun kindFromContentType(ct: String?): Kind? {
         val c = (ct ?: "").lowercase().substringBefore(';').trim()
         if (c.isEmpty() || c.contains("text/html") || c.contains("text/plain") || c.contains("application/json") || c.contains("text/css") || c.contains("javascript")) return null
@@ -382,9 +405,11 @@ object Extract {
         val pageText = listOfNotNull(
             doc.selectFirst("meta[property=og:description]")?.attr("content"), doc.selectFirst("meta[name=description]")?.attr("content"),
             doc.selectFirst("meta[name=author]")?.attr("content"), doc.selectFirst("[itemprop=author]")?.text(), doc.selectFirst("a[rel=author]")?.text(),
-            doc.select("[class*=channel],[class*=author],[class*=uploader],").take(3).joinToString(" ") { it.text().take(120) },
+            doc.select("[class*=channel],[class*=author],[class*=uploader]").take(3).joinToString(" ") { it.text().take(120) },
         ).joinToString(" ").replace(RX_CRAWLER_12, " ").trim().take(600)
         fun addVideo(u: String?, text: String? = null, kind: Kind? = null) {
+            // KVS embaralhado ("function/0/https://…"): só entra desembaralhado (TubePatterns), nunca como link relativo
+            if (u != null && RX_CRAWLER_13.containsMatchIn(u.trim())) return
             val a = abs(pageUrl, u) ?: return
             if (TitleFix.isSubtitleUrl(a) || isSegmentUrl(a)) return
             when {
@@ -408,12 +433,45 @@ object Extract {
             if (YTDLP_HOSTS.containsMatchIn(a) || isDash(a)) { server += a; kinds[a] = Kind.SERVER; putCtx(ctx, a, text) }
         }
 
+        /** Link sem extensão, mas o site diz o tipo (<source type="application/x-mpegURL">, "type":"video/mp4"…). */
+        fun addTyped(u: String?, type: String, text: String? = null) {
+            val a = abs(pageUrl, u) ?: return
+            if (TitleFix.isSubtitleUrl(a) || isSegmentUrl(a) || isVideoUrl(a) || isDash(a)) { addVideo(u, text); return }
+            val k = typeKind(type) ?: run { addVideo(u, text); return }
+            if (isPhotoUrl(a)) return
+            if (k == Kind.SERVER) { server += a; kinds[a] = Kind.SERVER } else { media += a; kinds[a] = k }
+            putCtx(ctx, a, text)
+        }
         val sameVideo = HashMap<String, Int>()
+        // prévia de card: vídeo mudo/em loop, sem controles, dentro do link para a página de OUTRO vídeo (o vídeo de verdade
+        // está naquela página, que o navegador abre à parte). Nunca é o vídeo principal desta página.
+        val hoverPreviews = HashSet<String>()
         doc.select("video[src], video source[src], source[src], video[data-src], source[data-src], video[data-url], source[data-url]").forEach { e ->
             val v = e.closest("video") ?: e
             val u = e.attr("src").ifBlank { e.attr("data-src") }.ifBlank { e.attr("data-url") }
-            addVideo(u, nearby(v))
+            if (v.tagName() == "video" && !v.hasAttr("controls") && (v.hasAttr("muted") || v.hasAttr("loop"))) {
+                val link = v.closest("a[href]")?.let { abs(pageUrl, it.attr("href")) }
+                if (link != null && !isVideoUrl(link) && link.substringBefore('#').trimEnd('/') != pageUrl.substringBefore('#').trimEnd('/'))
+                    abs(pageUrl, u)?.let { hoverPreviews += it }
+            }
+            val type = e.attr("type")
+            if (type.isNotBlank()) addTyped(u, type, nearby(v)) else addVideo(u, nearby(v))
             abs(pageUrl, u)?.let { sameVideo[it] = System.identityHashCode(v) }
+        }
+        // Plyr com YouTube/Vimeo: <div data-plyr-provider="youtube" data-plyr-embed-id="ID">
+        doc.select("[data-plyr-provider][data-plyr-embed-id]").forEach { e ->
+            val id = e.attr("data-plyr-embed-id").trim()
+            val u = when (e.attr("data-plyr-provider").lowercase()) {
+                "youtube" -> if (id.startsWith("http")) id else "https://www.youtube.com/watch?v=$id"
+                "vimeo" -> if (id.startsWith("http")) id else "https://vimeo.com/$id"
+                else -> null
+            }
+            addServer(u, nearby(e))
+        }
+        // "type":"application/x-mpegurl" ao lado de "src"/"file" sem extensão (Video.js data-setup, Flowplayer, Clappr, JW)
+        TYPED_SRC.findAll(html.replace("&quot;", "\"").replace("\\/", "/")).forEach { m ->
+            val u = m.groupValues[2].ifBlank { m.groupValues[3] }; val t = m.groupValues[1].ifBlank { m.groupValues[4] }
+            if (u.isNotBlank()) addTyped(u, t)
         }
         doc.select("[data-video],[data-video-src],[data-stream],[data-file],[data-src][data-type*=video],[data-url]").forEach { e ->
             val u = e.attr("data-video").ifBlank { e.attr("data-video-src") }.ifBlank { e.attr("data-stream") }.ifBlank { e.attr("data-file") }.ifBlank { e.attr("data-src") }.ifBlank { e.attr("data-url") }
@@ -442,11 +500,30 @@ object Extract {
         }
 
         val raw = html.replace("\\/", "/").replace("\\u002F", "/").replace("\\u002f", "/").replace("&amp;", "&")
+            .replace("&quot;", "\"").replace("&#34;", "\"").replace("&#39;", "'").replace("&#x27;", "'").replace("&#x2F;", "/").replace("&#47;", "/")
+            .replace("\\u0026", "&").replace("\\u003D", "=").replace("\\u003d", "=")
         URL_IN_TEXT.findAll(raw).forEach { m ->
             val u = m.value
             if (isPhotoUrl(u)) addPhoto(u) else addVideo(u)
         }
-        KVS.findAll(raw).forEach { addVideo(it.groupValues[1].replace(RX_CRAWLER_13, "")) }
+        // KVS embaralhado ("function/0/…") é desembaralhado pelo TubePatterns com o license_code; aqui só os links limpos
+        KVS.findAll(raw).forEach { val v = it.groupValues[1]; if (!RX_CRAWLER_13.containsMatchIn(v)) addVideo(v) }
+        // Padrões de players de sites de vídeo: KVS, link montado com pedaços, setVideoUrl/HLS, listas de qualidades
+        try { TubePatterns.extract(pageUrl, html).forEach { addVideo(it) } } catch (_: Exception) {}
+        PROTO_REL_MEDIA.findAll(raw).forEach { m -> addVideo("https:" + m.groupValues[1]) }
+        JW_MEDIA.findAll(raw).forEach { m -> val id = m.groupValues[1]; media += "https://cdn.jwplayer.com/manifests/$id.m3u8".also { kinds[it] = Kind.HLS } }
+        B64_LITERAL.findAll(html).take(600).forEach { m ->
+            val lit = m.groupValues[1]
+            val dec = try {
+                String(if (lit.contains('-') || lit.contains('_')) java.util.Base64.getUrlDecoder().decode(lit.trimEnd('='))
+                       else java.util.Base64.getDecoder().decode(lit), Charsets.UTF_8)
+            } catch (_: Exception) { null } ?: return@forEach
+            if (!B64_HINT.containsMatchIn(dec)) return@forEach
+            val d = dec.replace("\\/", "/").replace("\\u002F", "/").replace("\\u002f", "/").replace("&amp;", "&")
+            URL_IN_TEXT.findAll(d).forEach { u -> if (!isPhotoUrl(u.value)) addVideo(u.value, ogTitle) }
+            LD_VIDEO.findAll(d).forEach { addVideo(it.groupValues[1], ogTitle) }
+            REL_MEDIA.findAll(d).forEach { u -> if (!isPhotoUrl(u.groupValues[1])) addVideo(u.groupValues[1], ogTitle) }
+        }
         REL_MEDIA.findAll(raw).forEach { m ->
             val u = m.groupValues[1]
             if (isPhotoUrl(u)) addPhoto(u) else addVideo(u)
@@ -499,17 +576,23 @@ object Extract {
         fun emit(u: String, defaultKind: Kind) {
             val k = kinds[u] ?: defaultKind
             val own = TitleFix.clean(ctx[u])
-            val t = TitleFix.pick(own.take(150), mainTitle).ifBlank { mediaTitle(u, "") }
-            val extra = listOf(own, mainTitle, pageText).filter { it.isNotBlank() }.distinct().joinToString(" ").take(900)
+            // Título/texto do PRÓPRIO vídeo (legenda, título do card, JSON-LD do mesmo objeto). O título da página não é colado
+            // em cada vídeo: numa página com vários, todos viravam "o mesmo" no filtro por nome (V17Test). Quem precisa do
+            // título da página (navegador, varredura) já usa o da página quando o do vídeo é só o nome do arquivo.
+            val t = TitleFix.pick(own.take(150)).ifBlank { mediaTitle(u, "") }
+            val extra = listOf(own, pageText).filter { it.isNotBlank() }.distinct().joinToString(" ").take(900)
             vids += Found(u, pageUrl, t, k, extra = extra)
         }
         // várias <source> do mesmo <video> (idiomas/qualidades) = um vídeo só, o de maior qualidade
         val dropVariants = HashSet<String>()
         sameVideo.entries.groupBy { it.value }.values.filter { it.size > 1 }.forEach { g ->
             val us = g.map { it.key }.filter { it in media }
-            val best = us.maxByOrNull { MediaIdentity.withQuality(Found(it, pageUrl, "", Kind.DIRECT)).quality } ?: return@forEach
+            // mesma qualidade: prefere MP4 (abre em qualquer lugar e no Telegram) a WebM/OGG
+            fun extRank(u: String) = when { isHls(u) || isDash(u) -> 3; u.substringBefore('?').endsWith(".mp4", true) -> 2; else -> 1 }
+            val best = us.maxWithOrNull(compareBy<String>({ MediaIdentity.withQuality(Found(it, pageUrl, "", Kind.DIRECT)).quality }, { extRank(it) })) ?: return@forEach
             us.filter { it != best }.forEach { dropVariants += it }
         }
+        media.removeAll(hoverPreviews)
         val nonPrev = media.any { !isPreviewVideo(it) && it !in dropVariants }
         media.filterNot { (nonPrev && isPreviewVideo(it)) || it in dropVariants }.ifEmpty { media.toList() }.forEach {
             emit(it, when { isHls(it) -> Kind.HLS; isDash(it) -> Kind.SERVER; else -> Kind.DIRECT })
