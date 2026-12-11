@@ -304,7 +304,7 @@ object BrowserDetect {
             seenCards.clear(); keys.clear(); processed.clear(); seenCardThumbs.clear()
             hidden.values.forEach { d -> d.keys.forEach { keys[it] = d.key }; keys[d.key] = d.key }
         }
-        list.clear(); followed.clear()
+        list.clear(); followed.clear(); framesRead.clear()
     }
     /** Zera toda a memória em RAM/disco de duplicados do navegador (chamado ao limpar histórico/Apagar tudo/fila/falhas). */
     fun clearDedupMemory() {
@@ -453,15 +453,56 @@ object BrowserDetect {
         }
     }
 
+    /** iframes/embeds já abertos (por página), para não buscar o mesmo de novo a cada leitura. */
+    private val framesRead = java.util.Collections.synchronizedSet(HashSet<String>())
+    private val htmlScan = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread({ android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND); r.run() }, "html-scan").apply { isDaemon = true }
+    }.asCoroutineDispatcher()
+
+    /**
+     * HTML montado da página aberta (o navegador manda quando ele muda: rolagem, "ver mais", player montado depois).
+     * Acha os vídeos que ainda não fizeram pedido de rede: vários players na mesma página, og:video, JSON-LD,
+     * configs de JW/Video.js/Plyr/Flowplayer/Clappr/KVS e iframes de qualquer domínio (o HTML do iframe é lido à parte).
+     */
+    fun scanHtml(page: String, html: String) {
+        if (mode.intValue == 1 || html.isBlank() || !page.startsWith("http")) return
+        scope.launch(htmlScan) {
+            val sc = try { PageVideos.scan(page, html) } catch (e: Exception) { if (e is CancellationException) throw e; null } ?: return@launch
+            BrowserDiag.inc("html: vídeos lidos", sc.videos.size)
+            withContext(Dispatchers.Main) {
+                sc.videos.take(80).forEach { f ->
+                    try { intercepted(f.url, page, f.title, f.kind, src = "lido no HTML da página (player/<video>/og:video/JSON-LD)", ref = f.ref) } catch (_: Exception) {}
+                }
+            }
+            val title = pageInfo[normPage(page)]?.first.orEmpty()
+            for (fr in sc.frames.take(8)) {
+                if (!framesRead.add(normPage(page) + "|" + fr)) continue
+                val h = try { withTimeoutOrNull(12_000) { PageResolver.fetch(fr, page) } } catch (e: Exception) { if (e is CancellationException) throw e; null } ?: continue
+                val vs = try { PageVideos.scanFrame(fr, h, page, title) } catch (e: Exception) { if (e is CancellationException) throw e; emptyList() }
+                if (vs.isEmpty()) continue
+                BrowserDiag.inc("html: vídeos em iframe", vs.size)
+                withContext(Dispatchers.Main) {
+                    vs.take(20).forEach { f ->
+                        try { intercepted(f.url, page, f.title, f.kind, src = "lido no iframe/embed ${Trail.host(fr)}", ref = f.ref ?: fr) } catch (_: Exception) {}
+                    }
+                }
+            }
+        }
+    }
+
     /** Todas as listas HLS que o player pediu em cada página (a principal costuma estar entre elas). */
     private val seenHls = java.util.concurrent.ConcurrentHashMap<String, MutableSet<String>>()
     private fun seenFor(f: Found) = seenHls[normPage(f.page)]?.toList().orEmpty().filter { it != f.url }
-    private fun publish(f0: Found, extraKeys: List<String> = emptyList()) {
+    private fun publish(f0: Found, extraKeys: List<String> = emptyList(), low: Boolean = false) {
         val f = MediaIdentity.withQuality(f0)
         if (!isRealVideo(f) || TitleFix.isSubtitleUrl(f.url)) return
         val ks = (extraKeys + dedupeKeys(f)).distinct()
         val minH = Prefs.minHeight
-        if (minH > 0 && f.quality in 1 until minH && (f.kind == Kind.HLS || f.kind == Kind.DIRECT)) {
+        val lowBadge = PageVideos.lowQualityBadge(f.quality, minH, f.kind)
+        if (lowBadge != null && !low) {
+            // REGRESSÃO da 1.9.29/1.9.30 corrigida: o vídeo abaixo do mínimo não aparecia em lugar nenhum (só 1 por página,
+            // e só se a página ficasse vazia). Agora procura a versão maior; se não houver, entra na lista DESMARCADO com
+            // o aviso (dá para baixar mesmo assim). Cada vídeo da página vira o seu item.
             val ck = MediaIdentity.canonicalMedia(f.url)
             if (!boosted.add(ck)) return
             scope.launch {
@@ -472,20 +513,10 @@ object BrowserDetect {
                         Trail.add(listOf(f.url, nf.url, f.page), "qualidade máxima", "o player pediu ${f.quality}p; achei ${if (nf.quality > 0) "${nf.quality}p" else "a lista principal"} e troquei")
                         publish(nf.copy(title = f.title, extra = f.extra), ks)
                     } else {
-                        // não aparece em lugar nenhum; se o player pedir a versão maior depois (você troca para 1080), ela entra
-                        boosted.remove(ck)
-                        val q = if (nf != null && nf.quality > 0) nf.quality else f.quality
-                        Trail.addOnce(listOf(f.url, f.page), "ignorado", "qualidade ${q}p (abaixo de ${minH}p) • pedi ao player a maior qualidade")
+                        val g = if (nf != null && nf.url != f.url && MediaIdentity.isBetter(nf, f)) nf.copy(title = f.title, extra = f.extra) else f
+                        Trail.addOnce(listOf(f.url, f.page), "achado (qualidade baixa)", "${g.quality}p, abaixo de ${minH}p: entrou desmarcado • pedi ao player a maior qualidade")
                         askMaxQuality(f.page)
-                        scope.launch {
-                            delay(15_000)
-                            withContext(Dispatchers.Main) {
-                                // nada melhor apareceu e a página ficou sem vídeo nenhum: mostra este, desmarcado, para não ficar vazio
-                                val pk = normPage(f.page)
-                                if (list.none { normPage(it.f.page) == pk } && list.none { it.key == "low:$ck" } && !blocked(f, ks))
-                                    list += Det("low:$ck", f, sel = false, keys = ks.filter { it.startsWith("ip:") || it.startsWith("p:") }, badge = "só achei ${q}p (o site não deu maior)")
-                            }
-                        }
+                        publish(g, ks, low = true)
                     }
                 }
             }
@@ -519,7 +550,7 @@ object BrowserDetect {
                     preSent = cur.sent || BrowserHide.shouldHide(hideReasonOf(nf, pk))
                 } else if (preKey == null) preBlocked = blocked(f, ks)
             } catch (_: Exception) {}
-            withContext(Dispatchers.Main) { publishMain(f, ks, ksPage, preKey, preSent, preBlocked) }
+            withContext(Dispatchers.Main) { publishMain(f, ks, ksPage, preKey, preSent, preBlocked, if (low) lowBadge else null) }
         }
     }
     private fun isPageKey(k: String) = k.startsWith("ip:") || k.startsWith("p:") || k.startsWith("t:")
@@ -531,7 +562,7 @@ object BrowserDetect {
         return mediaIds(a.url).intersect(mediaIds(b.url)).isEmpty()
     }
 
-    private fun publishMain(f: Found, ks: List<String>, ksPage: List<String>, preKey: String?, preSent: Boolean, preBlocked: Boolean) {
+    private fun publishMain(f: Found, ks: List<String>, ksPage: List<String>, preKey: String?, preSent: Boolean, preBlocked: Boolean, lowBadge: String? = null) {
         // Sites com vários vídeos no MESMO endereço de página (ou mesmo título): antes o vídeo novo entrava no item do
         // anterior e ficava com o link antigo (baixava o mesmo de novo). Se só a página/título bate e o vídeo é outro,
         // vira um item próprio.
@@ -545,7 +576,7 @@ object BrowserDetect {
                     if (own.isNotEmpty()) {
                         Trail.addOnce(listOf(f.url, f.page), "item separado", "mesma página/título de outro vídeo, mas é outro vídeo: entrou como item próprio")
                         val free = synchronized(seenCards) { own.none { keys[it] != null } }
-                        publishMain(f, own, emptyList(), null, false, if (free) blocked(f, own) else false)
+                        publishMain(f, own, emptyList(), null, false, if (free) blocked(f, own) else false, lowBadge)
                         return
                     }
                 }
@@ -574,7 +605,13 @@ object BrowserDetect {
                 if (sent2) {
                     rememberHidden(keepTitle.page.ifBlank { keepTitle.url }, keepTitle, pk, hideReasonOf(keepTitle, pk))
                     list.removeAt(i)
-                } else list[i] = list[i].copy(f = keepTitle, sel = list[i].sel, keys = pk, state = 0)
+                } else {
+                    // chegou a versão boa de um vídeo que estava como "qualidade baixa": tira o aviso e marca
+                    val wasLow = list[i].force && list[i].badge.contains("(abaixo de ")
+                    val nowOk = better && lowBadge == null && wasLow
+                    list[i] = list[i].copy(f = keepTitle, sel = if (nowOk) matches(keepTitle) else list[i].sel, keys = pk, state = 0,
+                        badge = if (nowOk) "" else list[i].badge, force = if (nowOk) false else list[i].force)
+                }
             } else {
                 // escondido: se chegou uma versão melhor do mesmo vídeo (ex.: você trocou o player para 1080), fica a melhor
                 val j = suppressed.indexOfFirst { d -> d.keys.any { it in ks } || (d.f.kind != Kind.PHOTO && MediaIdentity.same(d.f, f)) }
@@ -595,7 +632,8 @@ object BrowserDetect {
             return
         }
         synchronized(seenCards) { ks.forEach { keys[it] = k } }
-        list += Det(k, f, sel = matches(f), keys = ksPage)
+        // abaixo da qualidade mínima: aparece desmarcado com o aviso; se marcado, baixa mesmo assim (force)
+        list += if (lowBadge != null) Det(k, f, sel = false, keys = ksPage, badge = lowBadge, force = true) else Det(k, f, sel = matches(f), keys = ksPage)
     }
 
     private val QUALITY_TOK = Regex("""(?i)(?:[_.\-/]|^)(?:\d{3,4}p\d{0,2}|[1-8]k|uhd|fhd|hd|sd|ld|hq|lq|low|high|medium|mobile|source|original|\d{3,4}x\d{3,4}|\d{3,5}k)(?=$|[_.\-/])""")
@@ -607,7 +645,9 @@ object BrowserDetect {
     private fun normMedia(u: String): String {
         val noQ = u.substringBefore('#').substringBefore('?').lowercase()
         val path = noQ.substringAfter("://").substringAfter('/')
-        return QUALITY_TOK.replace(path, "").replace(Regex("/+"), "/")
+        // + o parâmetro que identifica o vídeo quando o arquivo é genérico (get_video?id=1 e ?id=2 são vídeos diferentes;
+        // antes viravam a mesma chave e só o primeiro da página aparecia)
+        return QUALITY_TOK.replace(path, "").replace(Regex("/+"), "/") + MediaIdentity.mediaIdQuery(u)
     }
     private fun stem(u: String): String {
         val n = Extract.fileName(u).lowercase().substringBeforeLast('.')

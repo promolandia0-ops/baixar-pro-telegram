@@ -251,6 +251,25 @@ fun BrowserScreen(visible: Boolean = true, onLeaveTab: () -> Unit = {}, onUse: (
     // Coleta: no máximo 1 por vez e no máximo a cada ~1,2 s (antes: a cada rolagem + a cada 2,5 s, sem esperar a anterior
     // terminar, rodando o script de vídeo e o de foto juntos). JSON lido fora da thread da tela.
     val collectState = remember { object { var busy = false; var lastAt = 0L; var photoTurn = 0; var photoAt = 0L; var epoch = -1 } }
+    val htmlState = remember { object { var at = 0L; var busy = false } }
+    // HTML montado da página (só quando mudou de tamanho; no máximo a cada 4 s): players que ainda não pediram o vídeo,
+    // og:video, JSON-LD, configs de player e iframes. Roda sozinho depois de abrir a página (junto da leitura de pedidos)
+    // e no Procurar. Antes o navegador só via o <video> com endereço e os pedidos de rede: vários vídeos ficavam de fora.
+    fun scanHtmlNow(v: WebView, page: String, force: Boolean) {
+        if (BrowserDetect.mode.intValue == 1 || !page.startsWith("http")) return
+        val now = System.currentTimeMillis()
+        val gap = if (now - BrowserDetect.pageAt.longValue < 60_000) 4_000L else 10_000L
+        if (!force && (now - htmlState.at < gap || (htmlState.busy && now - htmlState.at < 15_000))) return
+        htmlState.at = now; htmlState.busy = true
+        if (force) v.evaluateJavascript("window.__bptHtmlN=-1") { }
+        v.evaluateJavascript(br.geracaoai.baixartg.core.PageVideos.JS_HTML) { hraw ->
+            htmlState.busy = false
+            collectScope.launch {
+                val h = br.geracaoai.baixartg.core.PageVideos.decodeJsString(hraw)
+                if (h.isNotBlank()) BrowserDetect.scanHtml(page, h)
+            }
+        }
+    }
     val collect = remember { Runnable {
         val v = web ?: return@Runnable
         val page = v.url ?: return@Runnable
@@ -271,6 +290,9 @@ fun BrowserScreen(visible: Boolean = true, onLeaveTab: () -> Unit = {}, onUse: (
                 } catch (_: Exception) {}
             }
         }
+        // HTML montado (só quando mudou; no máximo a cada 4 s): players que ainda não pediram o vídeo, og:video,
+        // JSON-LD, configs de player e iframes. Antes o navegador só via o <video> com endereço e os pedidos de rede.
+        scanHtmlNow(v, page, full)
         v.evaluateJavascript(if (full) JsScripts.COLLECT else JsScripts.COLLECT_INC) { raw ->
             BrowserDiag.timed(System.currentTimeMillis() - now)
             collectScope.launch {
@@ -348,6 +370,7 @@ fun BrowserScreen(visible: Boolean = true, onLeaveTab: () -> Unit = {}, onUse: (
                     }
                 } catch (_: Exception) {}
             }
+            try { scanHtmlNow(v, page, false) } catch (_: Exception) {}
             if (left > 0) handler.postDelayed(this, 2_500)
         }
     } }
