@@ -61,12 +61,7 @@ object Sent {
     fun isQueued(keys: Collection<String>) = keys.any { it in queued }
     val size get() = set.size
     @Volatile var onClear: (() -> Unit)? = null
-    /** Só a memória de “já enviado” (não apaga o histórico visível nem o “já pedido”). */
-    @Synchronized fun clearSentOnly() {
-        set.clear(); canonIdx.clear(); stemIdx.clear(); file?.delete()
-        try { VisualHash.clear() } catch (_: Throwable) {}
-        try { onClear?.invoke() } catch (_: Throwable) {}
-    }
+    /** Apaga a memória de já enviado E de já pedido. Use [DedupMemory.clearAll] para apagar tudo da deduplicação. */
     @Synchronized fun clear() {
         set.clear(); canonIdx.clear(); stemIdx.clear(); file?.delete()
         queued.clear(); qfile?.delete()
@@ -113,7 +108,13 @@ object Sent {
         if (MediaIdentity.usefulStem(stem) && stem.length >= 8) k += "s:" + stem
         k += bunkrKeys(f.url)
         if (Bunkr.applies(f)) k += bunkrKeys(f.page)
-        if (norm(f.url) == norm(f.page) || f.kind == Kind.MEGA) k += "p:" + norm(f.page)
+        if (norm(f.url) == norm(f.page) || f.kind == Kind.MEGA) {
+            // a página sem a query juntava vídeos diferentes (youtube.com/watch?v=A e ?v=B viravam "p:youtube.com/watch")
+            val pq = DupKeys.keptQuery(f.page.substringBefore('#').substringAfter('?', "")).lowercase()
+            k += "p:" + norm(f.page) + (if (pq.isEmpty()) "" else "?$pq")
+        }
+        // URL limpa (sem rastreio/assinatura), id do vídeo no site e título+duração do card (só vídeos)
+        k += DupKeys.keysFor(f)
         return k
     }
 

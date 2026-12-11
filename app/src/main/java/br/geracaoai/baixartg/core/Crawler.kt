@@ -382,7 +382,7 @@ object Extract {
         val pageText = listOfNotNull(
             doc.selectFirst("meta[property=og:description]")?.attr("content"), doc.selectFirst("meta[name=description]")?.attr("content"),
             doc.selectFirst("meta[name=author]")?.attr("content"), doc.selectFirst("[itemprop=author]")?.text(), doc.selectFirst("a[rel=author]")?.text(),
-            doc.select("[class*=channel],[class*=author],[class*=uploader],").take(3).joinToString(" ") { it.text().take(120) },
+            doc.select("[class*=channel],[class*=author],[class*=uploader]").take(3).joinToString(" ") { it.text().take(120) },
         ).joinToString(" ").replace(RX_CRAWLER_12, " ").trim().take(600)
         fun addVideo(u: String?, text: String? = null, kind: Kind? = null) {
             val a = abs(pageUrl, u) ?: return

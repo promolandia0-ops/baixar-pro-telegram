@@ -257,9 +257,7 @@ object Pipeline {
         gone.forEach { releaseQueue(it) }
         History.clear()
         if (alsoSentMemory) {
-            Sent.clear()
-            try { VisualHash.clear() } catch (_: Throwable) {}; try { VideoQuality.clear() } catch (_: Throwable) {}
-            try { Prefs.synced = false } catch (_: Throwable) {}
+            DedupMemory.clearAll()
         }
         paused.value = false; saveAsync(); notifyCleared()
     }
@@ -345,6 +343,25 @@ object Pipeline {
 
     fun hideReason(f: Found?, keys: Collection<String>): BrowserHide.Reason =
         BrowserHide.decide(isActiveFor(keys), confirmedSentFor(f, keys), finishedStatusFor(keys))
+
+    /**
+     * Pulado por ser REPETIDO (mesmo vídeo já enviado): grava as marcas deste link também como "já enviado", para ele
+     * não voltar a aparecer na lista do navegador/busca nem ser baixado de novo. Apagar o histórico tira essas marcas.
+     */
+    private fun markDupSkipped(t: PItem, msg: String, ks: Set<String> = emptySet(), extra: List<String> = emptyList()) {
+        try {
+            val f = t.f
+            if (f != null) { if (isPhoto(t)) Sent.markPhotoSent(sentKeys(t) + extra) else Sent.markSent(f, sentKeys(t) + extra) }
+        } catch (_: Exception) {}
+        markSkipped(t, msg, ks)
+    }
+
+    /** Apagar histórico: tira da fila os enviados e os pulados (eles também contam como "já enviado" na hora de esconder). */
+    fun forgetFinished() {
+        synchronized(lock) { items.value = items.value.filter { it.st != PS.DONE && it.st != PS.SKIP } }
+        idKeyCache.clear()
+        saveAsync()
+    }
 
     private fun markSkipped(t: PItem, msg: String, ks: Set<String> = emptySet()) {
         if (ks.isNotEmpty()) synchronized(claimed) { claimed.removeAll(ks) }
@@ -584,7 +601,7 @@ object Pipeline {
             if (cur.id in userCancel) { markCancelled(cur); continue }
             val f = cur.f!!
             if (!cur.force && sentBefore(cur)) {
-                markSkipped(cur, "já enviado antes (pulado)")
+                markDupSkipped(cur, "já enviado antes (pulado)")
                 continue
             }
             val ks = claimKeys(cur)
@@ -813,7 +830,7 @@ object Pipeline {
             // Idempotência: confere de novo logo antes de enviar
             val fk = Jobs.fileKey(file)
             if (!t.force && ((fk != null && Sent.has(fk)) || sentBefore(t))) {
-                markSkipped(t, "mesmo arquivo já enviado antes (pulado)", ks)
+                markDupSkipped(t, "mesmo arquivo já enviado antes (pulado)", ks, listOfNotNull(fk))
                 return
             }
             // Resolução real e repetido pela duração (lê só as informações do arquivo; funciona com o navegador aberto)
@@ -827,7 +844,13 @@ object Pipeline {
                     return
                 }
                 if (!t.force) VideoQuality.repeatOf(siteHost, meta.durMs, file.length(), meta.w, meta.h, t.title)?.let { prev ->
-                    markSkipped(t, "repetido: mesmo vídeo que «${prev.take(80)}» (mesma duração, mesmo site)", ks)
+                    markDupSkipped(t, "repetido: mesmo vídeo que «${prev.take(80)}» (mesma duração, mesmo site)", ks, listOfNotNull(fk))
+                    return
+                }
+                // mesmo site + mesmo título (longo, não genérico) + mesma duração (±1 s) de um já enviado
+                val tdProbe = DupKeys.titleDurProbe(t.page.ifBlank { f.page.ifBlank { f.url } }, t.title, ((meta.durMs + 500) / 1000).toInt())
+                if (!t.force && tdProbe.any { Sent.has(it) }) {
+                    markDupSkipped(t, "repetido: mesmo título e mesma duração de um vídeo já enviado", ks, listOfNotNull(fk))
                     return
                 }
             }
@@ -845,7 +868,7 @@ object Pipeline {
                         if (Prefs.replaceHigher && vfp.pixels > m.pixels) {
                             VisualHash.release(t.id)   // qualidade maior: envia esta também
                         } else {
-                            markSkipped(t, "igual a: " + m.title.ifBlank { "vídeo já enviado" }.take(90), ks)
+                            markDupSkipped(t, "igual a: " + m.title.ifBlank { "vídeo já enviado" }.take(90), ks, listOfNotNull(fk))
                             return
                         }
                     }
@@ -874,7 +897,8 @@ object Pipeline {
                 if (t.id in userCancel || e is UserCancelException) { markCancelled(t, ks); return }
                 stalled(t, ks, "envio"); return
             } finally { itemJobs.remove(t.id); beat.remove(t.id) }
-            if (isPhoto(t)) Sent.markPhotoSent(sentKeys(t) + listOfNotNull(fk)) else Sent.markSent(f, sentKeys(t) + listOfNotNull(fk)); History.add(f, size)
+            val tdKey = meta?.let { DupKeys.titleDurKey(t.page.ifBlank { f.page.ifBlank { f.url } }, t.title, ((it.durMs + 500) / 1000).toInt()) }
+            if (isPhoto(t)) Sent.markPhotoSent(sentKeys(t) + listOfNotNull(fk)) else Sent.markSent(f, sentKeys(t) + listOfNotNull(fk, tdKey)); History.add(f, size)
             if (meta != null) VideoQuality.markSent(siteHost, meta.durMs, t.title, size, meta.w, meta.h)
             Trail.add(listOf(f.url, t.page, f.page), "Telegram: enviado ✓", "marcas gravadas como já enviado: " + sentKeys(t).plus(Sent.keysOf(f)).map { it.substringBefore(':') }.distinct().joinToString())
             synchronized(claimed) { claimed.removeAll(claimKeys(t)) }

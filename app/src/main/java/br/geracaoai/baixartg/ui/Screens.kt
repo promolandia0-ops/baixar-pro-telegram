@@ -339,8 +339,9 @@ fun SiteTab(goQueue: () -> Unit) {
                 }
                 // enviados / na fila somem daqui (acompanhe na Fila); só fica o que ainda não foi mandado
                 val open = if (onlyPhotos) emptyList() else items.filter { it.f.kind != Kind.PHOTO && !it.sent && it.st != St.DONE && it.st !in setOf(St.DOWN, St.READY, St.UP) && !(phase == Phase.RUNNING && it.sel) }
-                val gone = if (onlyPhotos) 0 else items.count { it.f.kind != Kind.PHOTO } - open.size
-                if (gone > 0) item { Text("$gone vídeo(s) já enviados ou na fila — veja na Fila.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                // repetidos (já enviados antes) não aparecem nem são contados aqui
+                val gone = if (onlyPhotos) 0 else items.count { it.f.kind != Kind.PHOTO && !it.sent } - open.size
+                if (gone > 0) item { Text("$gone vídeo(s) na fila ou enviados agora — veja na Fila.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 items(open.take(400), key = { it.id }) { it -> ItemRow(it, phase == Phase.LIST || phase == Phase.IDLE) }
                 if (open.size > 400) item { Text("Mostrando 400 de ${open.size}. Abra a Fila para o restante.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 photosSection(phase)
@@ -621,11 +622,11 @@ private fun ClearQueueDialog(which: String, l: List<Pipeline.PItem>, setWhich: (
         AlertDialog(onDismissRequest = close, title = { Text("Limpar") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Cada botão pede confirmação. O que falhou volta a aparecer no navegador. O histórico e a memória de “já enviado” são coisas diferentes.")
+                    Text("Cada botão pede confirmação. O que falhou volta a aparecer no navegador. Apagar o histórico faz os já enviados voltarem a aparecer.")
                     OutlinedButton({ setWhich("falhas") }, Modifier.fillMaxWidth(), enabled = failN > 0) { Text("Apagar falhas ($failN)", maxLines = 1) }
                     OutlinedButton({ setWhich("fila") }, Modifier.fillMaxWidth(), enabled = queueN > 0) { Text("Apagar fila ($queueN)", maxLines = 1) }
                     OutlinedButton({ setWhich("enviados") }, Modifier.fillMaxWidth(), enabled = doneN > 0) { Text("Apagar baixados/enviados ($doneN)", maxLines = 1) }
-                    OutlinedButton({ setWhich("historico") }, Modifier.fillMaxWidth(), enabled = histN > 0) { Text("Apagar histórico ($histN)", maxLines = 1) }
+                    OutlinedButton({ setWhich("historico") }, Modifier.fillMaxWidth(), enabled = histN > 0 || Sent.size > 0) { Text("Apagar histórico ($histN)", maxLines = 1) }
                     Button({ setWhich("tudo") }, Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)) { Text("Apagar tudo") }
                 }
             },
@@ -636,29 +637,14 @@ private fun ClearQueueDialog(which: String, l: List<Pipeline.PItem>, setWhich: (
     val (title, body, act) = when (which) {
         "falhas" -> Triple("Apagar falhas?", "Saiem da fila as falhas e o que está em análise. Voltam a aparecer no navegador para baixar de novo.", { Pipeline.clearFailed() })
         "fila" -> Triple("Apagar fila?", "Sai o que ainda não foi enviado (incluindo o que está baixando). O que já foi enviado e o histórico ficam.", { Pipeline.clearQueue() })
-        "enviados" -> Triple("Apagar baixados/enviados?", "Tira da fila só os que já foram enviados. O histórico e a memória de “já enviado” continuam (eles não voltam a aparecer no navegador).", { Pipeline.clearDone() })
-        "historico" -> Triple("Apagar histórico?", "Apaga a lista do Histórico (os envios feitos). A memória de “já enviado” — que esconde no navegador o que já foi mandado — é outra coisa: você escolhe abaixo.", { })
-        "tudo" -> Triple("Apagar tudo?", "Limpa a fila inteira (falhas, pendentes e enviados) e a lista do Histórico. A memória de “já enviado” você escolhe abaixo.", { })
+        "enviados" -> Triple("Apagar baixados/enviados?", "Tira da fila só os que já foram enviados. O histórico continua (eles não voltam a aparecer no navegador).", { Pipeline.clearDone() })
+        "historico" -> Triple("Apagar histórico?", "Apaga o histórico de enviados e de repetidos. Os vídeos e fotos já enviados voltam a aparecer no navegador e na busca e podem ser baixados de novo.", { Jobs.clearHistory() })
+        "tudo" -> Triple("Apagar tudo?", "Limpa a fila inteira (falhas, pendentes e enviados) e o histórico de enviados e de repetidos. Tudo volta a poder ser baixado.", { Pipeline.clearAll(alsoSentMemory = true); Jobs.clearHistory() })
         else -> Triple("", "", { })
     }
-    var alsoMem by remember(which) { mutableStateOf(which == "tudo") }
     AlertDialog(onDismissRequest = close, title = { Text(title) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(body)
-                if (which == "historico" || which == "tudo") {
-                    SwitchRow("Também apagar a memória de já enviado", "Se ligar, os itens já mandados voltam a aparecer no navegador para baixar de novo.", alsoMem) { alsoMem = it }
-                }
-            }
-        },
-        confirmButton = { TextButton({
-            when (which) {
-                "historico" -> { Jobs.clearHistoryList(); if (alsoMem) Jobs.clearSentMemory() }
-                "tudo" -> { Pipeline.clearAll(alsoSentMemory = alsoMem); if (alsoMem) Jobs.clearSentMemory() }
-                else -> act()
-            }
-            close()
-        }) { Text("Apagar") } },
+        text = { Text(body) },
+        confirmButton = { TextButton({ act(); close() }) { Text("Apagar") } },
         dismissButton = { TextButton(close) { Text("Cancelar") } })
 }
 
@@ -695,12 +681,12 @@ fun SelectionTools(query: MutableState<String>, showSend: Boolean) {
     val items by Jobs.items.collectAsState(); val phase by Jobs.phase.collectAsState()
     if (items.isEmpty()) return
     val editable = phase == Phase.LIST || phase == Phase.IDLE
-    val sel = items.count { it.sel }; val sentN = items.count { it.sent }
+    val sel = items.count { it.sel }
     val selBytes = items.filter { it.sel && it.total > 0 }.sumOf { it.total }; val unknown = items.count { it.sel && it.total <= 0 }
     val qWords = remember(query.value) { NameFilter.words(query.value) }
     val shown = remember(items, qWords) { if (qWords.isEmpty()) items else items.filter { NameFilter.matches(it.f, qWords) } }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("$sel de ${items.size} marcados" + (if (sentN > 0) " • $sentN já enviados" else "") + (if (selBytes > 0) " • ${fmtBytes(selBytes)}" + (if (unknown > 0) " + $unknown sem tamanho" else "") else ""),
+        Text("$sel de ${items.count { !(it.sent && it.st == St.WAIT) }} marcados" + (if (selBytes > 0) " • ${fmtBytes(selBytes)}" + (if (unknown > 0) " + $unknown sem tamanho" else "") else ""),
             style = MaterialTheme.typography.titleSmall)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             val p = PaddingValues(horizontal = 8.dp)
@@ -737,7 +723,8 @@ fun SelectionTools(query: MutableState<String>, showSend: Boolean) {
 @Composable
 fun ItemsList(q: String, videosOnly: Boolean = false) {
     val all by Jobs.items.collectAsState(); val phase by Jobs.phase.collectAsState()
-    val items = remember(all, videosOnly) { if (videosOnly) all.filter { it.f.kind != Kind.PHOTO && !it.sent && it.st != St.DONE } else all }
+    // repetido (já enviado antes) não aparece em lugar nenhum; volta se o histórico for apagado
+    val items = remember(all, videosOnly) { if (videosOnly) all.filter { it.f.kind != Kind.PHOTO && !it.sent && it.st != St.DONE } else all.filter { !(it.sent && it.st == St.WAIT) } }
     val qWords = remember(q) { NameFilter.words(q) }
     val shown = remember(items, qWords) { if (qWords.isEmpty()) items else items.filter { NameFilter.matches(it.f, qWords) } }
     var limit by remember { mutableIntStateOf(200) }
@@ -797,14 +784,13 @@ fun HistoryTab(goQueue: () -> Unit) {
     val busy = phase == Phase.CRAWLING || phase == Phase.RUNNING
     val df = remember { SimpleDateFormat("dd/MM/yyyy HH:mm", Locale("pt", "BR")) }
     var confirm by remember { mutableStateOf(false) }
-    var alsoMem by remember { mutableStateOf(false) }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = listPad, verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("${hist.size} envios no histórico", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
                 TextButton({ Jobs.syncTelegram() }) { Icon(Icons.Rounded.Sync, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Sincronizar") }
             }
-            Text("Esta lista é o histórico dos envios. A memória de “já enviado” (que esconde no navegador o que já foi mandado) é outra coisa, e você escolhe se apaga junto.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("O que já foi enviado (ou pulado como repetido) não aparece de novo no navegador nem na busca. Apagar o histórico faz tudo voltar a aparecer.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (sync.isNotBlank()) Text(sync, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (hist.isEmpty()) item { EmptyState(Icons.Rounded.History, "Nenhum envio ainda", "Os vídeos enviados ao Telegram aparecem aqui.") }
@@ -821,14 +807,11 @@ fun HistoryTab(goQueue: () -> Unit) {
                 }
             }
         }
-        if (hist.isNotEmpty()) item { TextButton({ confirm = true }, Modifier.fillMaxWidth()) { Text("Apagar histórico inteiro", color = MaterialTheme.colorScheme.error) } }
+        if (hist.isNotEmpty() || Sent.size > 0) item { TextButton({ confirm = true }, Modifier.fillMaxWidth()) { Text("Apagar histórico inteiro", color = MaterialTheme.colorScheme.error) } }
     }
-    if (confirm) AlertDialog({ confirm = false; alsoMem = false }, confirmButton = { TextButton({ Jobs.clearHistoryList(); if (alsoMem) Jobs.clearSentMemory(); confirm = false; alsoMem = false }) { Text("Apagar") } },
-        dismissButton = { TextButton({ confirm = false; alsoMem = false }) { Text("Cancelar") } }, title = { Text("Apagar histórico?") },
-        text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Apaga de vez a lista do Histórico (não fica guardada em outro lugar).")
-            SwitchRow("Também apagar a memória de já enviado", "Se ligar, o que já foi mandado volta a aparecer no navegador. Se não ligar, eles continuam escondidos como já enviados.", alsoMem) { alsoMem = it }
-        } })
+    if (confirm) AlertDialog({ confirm = false }, confirmButton = { TextButton({ Jobs.clearHistory(); confirm = false }) { Text("Apagar") } },
+        dismissButton = { TextButton({ confirm = false }) { Text("Cancelar") } }, title = { Text("Apagar histórico?") },
+        text = { Text("Apaga de vez o histórico de enviados e de repetidos. Os vídeos e fotos já enviados voltam a aparecer no navegador e na busca e podem ser baixados de novo.") })
 }
 
 // ---------------- Configurações ----------------
@@ -905,23 +888,16 @@ fun SettingsScreen(onClose: () -> Unit, onDedupe: () -> Unit = {}) {
                 val sync by Jobs.syncStatus.collectAsState()
                 var keysN by remember { mutableIntStateOf(Sent.size) }
                 val histN = History.list.collectAsState().value.size
-                var confirmH by remember { mutableStateOf("") }
-                var alsoMem by remember { mutableStateOf(false) }
-                Text("A lista do Histórico (aba Histórico, $histN itens) mostra o que foi enviado. A memória de já enviado ($keysN chaves) é o que esconde esses itens no navegador. São coisas diferentes.")
+                var confirmH by remember { mutableStateOf(false) }
+                Text("Histórico: $histN envios, $keysN marcas de já enviado/repetido. O que já foi enviado não aparece de novo no navegador nem na busca. Apagar o histórico faz tudo voltar a aparecer.")
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilledTonalButton({ Jobs.syncTelegram() }, Modifier.weight(1f)) { Icon(Icons.Rounded.Sync, null); Spacer(Modifier.width(6.dp)); Text("Sincronizar", maxLines = 1) }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton({ confirmH = "list" }, Modifier.weight(1f), enabled = histN > 0) { Text("Apagar histórico", maxLines = 1) }
-                    OutlinedButton({ confirmH = "mem" }, Modifier.weight(1f), enabled = keysN > 0) { Text("Apagar já enviado", maxLines = 1) }
+                    OutlinedButton({ confirmH = true }, Modifier.weight(1f), enabled = histN > 0 || keysN > 0) { Text("Apagar histórico", maxLines = 1) }
                 }
                 if (sync.isNotBlank()) { Text(sync, style = MaterialTheme.typography.bodySmall); LaunchedEffect(sync) { keysN = Sent.size } }
-                if (confirmH == "list") AlertDialog({ confirmH = ""; alsoMem = false }, confirmButton = { TextButton({ Jobs.clearHistoryList(); if (alsoMem) { Jobs.clearSentMemory(); keysN = Sent.size }; confirmH = "" }) { Text("Apagar") } },
-                    dismissButton = { TextButton({ confirmH = ""; alsoMem = false }) { Text("Cancelar") } }, title = { Text("Apagar histórico?") },
-                    text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { Text("Apaga de vez a lista do Histórico."); SwitchRow("Também apagar a memória de já enviado", "Se ligar, o que já foi mandado volta a aparecer no navegador.", alsoMem) { alsoMem = it } } })
-                if (confirmH == "mem") AlertDialog({ confirmH = "" }, confirmButton = { TextButton({ Jobs.clearSentMemory(); keysN = Sent.size; confirmH = "" }) { Text("Apagar") } },
-                    dismissButton = { TextButton({ confirmH = "" }) { Text("Cancelar") } }, title = { Text("Apagar memória de já enviado?") },
-                    text = { Text("Os itens já mandados voltam a aparecer no navegador. A lista do Histórico continua.") })
+                if (confirmH) AlertDialog({ confirmH = false }, confirmButton = { TextButton({ Jobs.clearHistory(); keysN = Sent.size; confirmH = false }) { Text("Apagar") } },
+                    dismissButton = { TextButton({ confirmH = false }) { Text("Cancelar") } }, title = { Text("Apagar histórico?") },
+                    text = { Text("Apaga o histórico de enviados e de repetidos. Os vídeos e fotos já enviados voltam a aparecer no navegador e na busca e podem ser baixados de novo.") })
             }
             OutlinedButton({ scope.launch { try { Td.send(TdApi.LogOut()) } catch (_: Exception) {} }; onClose() }, Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium,
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Icon(Icons.AutoMirrored.Rounded.Logout, null); Spacer(Modifier.width(8.dp)); Text("Sair do Telegram") }

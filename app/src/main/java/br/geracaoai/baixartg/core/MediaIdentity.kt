@@ -139,10 +139,14 @@ object MediaIdentity {
         if (usefulStem(stem)) return ""
         val q = url.substringBefore('#').substringAfter('?', "")
         if (q.isBlank()) return ""
-        val ps = q.split('&').filter { part ->
+        // parâmetros de id conhecidos (como antes) + qualquer outro que não seja rastreio/assinatura/tempo/qualidade.
+        // Antes "media?u=A" e "media?u=B" (nome de parâmetro desconhecido) viravam a MESMA chave: vídeos diferentes sumiam.
+        val idParts = q.split('&').filter { part ->
             val k = part.substringBefore('=').lowercase()
             part.isNotBlank() && '=' in part && part.substringAfter('=').isNotBlank() && k in ID_QUERY
-        }.map { it.lowercase() }.sorted()
+        }.map { it.lowercase() }
+        val other = DupKeys.keptQuery(q).split('&').filter { it.isNotBlank() && it.substringBefore('=') !in ID_QUERY }.map { it.lowercase() }
+        val ps = (idParts + other).distinct().sorted()
         return if (ps.isEmpty()) "" else "?" + ps.joinToString("&")
     }
 
