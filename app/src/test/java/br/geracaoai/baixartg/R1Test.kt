@@ -158,4 +158,30 @@ class R1Test {
         assertFalse(u.toString(), "https://cdn.site.com/clip1.mp4" in u)
         assertFalse(u.toString(), "https://cdn.site.com/clip2.mp4" in u)
     }
+
+    // R2-1 — o MESMO vídeo com assinatura/sessão nova continua sendo o mesmo (e os diferentes continuam separados)
+    @Test fun r2_mesmoVideo_outraSessao() {
+        val pg = "https://site.com/video/123"
+        fun h(u: String) = Found(u, pg, "t", if (u.contains(".m3u8")) Kind.HLS else Kind.DIRECT)
+        for ((a, b) in listOf(
+            "https://cdn.site.com/hls/abc123/index.m3u8?st=XyZ12aa&e=1700000000" to "https://cdn.site.com/hls/abc123/index.m3u8?st=Q9w8bb&e=1700009999",
+            "https://cdn.site.com/v/9981/master.m3u8?h=0123456789abcdef0123456789abcdef&e=1700000000" to "https://cdn.site.com/v/9981/master.m3u8?h=fedcba9876543210fedcba9876543210&e=1700005000",
+            "https://cdn.site.com/stream/abcdef123456?h=0123456789abcdef0123456789abcdef" to "https://cdn.site.com/stream/abcdef123456?h=fedcba9876543210fedcba9876543210",
+            "https://cdn.site.com/media/8f3a2b1c9d77?ttl=1700000000&cdn=2" to "https://cdn.site.com/media/8f3a2b1c9d77?ttl=1700001234&cdn=3",
+            "https://cdn.site.com/files/abcd1234efgh?__gda__=1700000000_0123456789abcdef0123456789abcdef" to "https://cdn.site.com/files/abcd1234efgh?__gda__=1700000999_fedcba9876543210fedcba9876543210",
+            "https://cdn.site.com/v/aula-tres-completa.mp4?verify=1700000000-abc&s=1" to "https://cdn.site.com/v/aula-tres-completa.mp4?verify=1700000099-def&s=2",
+            "https://site.com/get_file/3/0123456789abcdef0123456789abcdef/12000/12345/12345.mp4/?rnd=1700000000" to "https://site.com/get_file/3/fedcba9876543210fedcba9876543210/12000/12345/12345.mp4/?rnd=1700000500",
+            "https://rr3.googlevideo.com/videoplayback?expire=1700000000&ei=aaa&id=o-ABC&itag=22&mn=sn-a&sig=xx" to "https://rr5.googlevideo.com/videoplayback?expire=1700009999&ei=bbb&id=o-ABC&itag=22&mn=sn-b&sig=zz",
+        )) assertTrue("$a × $b", MediaIdentity.same(h(a), h(b)))
+        // histórico: enviado com um token, reconhecido com outro
+        Sent.init(tmp("r2")); Sent.clear()
+        Sent.markSent(h("https://cdn.site.com/hls/abc123/index.m3u8?st=XyZ12aa&e=1700000000"))
+        assertTrue(Sent.hasCanonical(h("https://cdn.site.com/hls/abc123/index.m3u8?st=Q9w8bb&e=1700009999")))
+        assertFalse(Sent.hasCanonical(h("https://cdn.site.com/hls/abc999/index.m3u8?st=Q9w8bb&e=1700009999")))
+        // diferentes continuam separados
+        for ((a, b) in listOf(
+            "https://cdn.site.com/player.php?src=clip77&token=abc" to "https://cdn.site.com/player.php?src=clip88&token=abc",
+            "https://cdn.site.com/stream/aaaa1111" to "https://cdn.site.com/stream/bbbb2222",
+        )) assertFalse("$a × $b", MediaIdentity.same(h(a), h(b)))
+    }
 }

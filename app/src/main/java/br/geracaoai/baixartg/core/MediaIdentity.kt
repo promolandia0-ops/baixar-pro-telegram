@@ -108,7 +108,7 @@ object MediaIdentity {
         val base = stripQueryNoParams(url)
         val stripped = stripQuality(base)
         // volta ao comportamento da v1.9.7; só preserva query identificadora (id, vid, etc.) se o arquivo for genérico
-        val iq = if (!fileIdentifies(url)) mediaIdQuery(url) else ""
+        val iq = mediaIdQuery(url)
         return if (iq.isNotEmpty()) stripped + iq else stripped
     }
 
@@ -137,6 +137,31 @@ object MediaIdentity {
         return MEDIA_FILE.containsMatchIn(file) && usefulStem(fileStem(url))
     }
 
+    private val ID_SEG = Regex("""^(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{6,64}$""")
+    private val DIR_ID = Regex("""^(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{3,64}$""")
+    private val GENERIC_MANIFEST = Regex("""(?i)^(?:index|master|playlist|manifest|video|stream|chunklist|prog_index|main)(?:_[a-z0-9]+)?\.(?:m3u8|mpd)$""")
+    private val QUALITY_SEG = Regex("""(?i)^(?:\d{3,4}p\d{0,2}|[1-8]k|\d{3,5}k(?:bps)?|\d{3,4}x\d{3,4}|hd|sd|fhd|uhd|low|high|mobile|source|original)$""")
+    private fun segments(url: String): List<String> {
+        val raw = try { URI(url.trim().substringBefore('#').replace(" ", "%20")).rawPath ?: "" } catch (_: Exception) { url.substringBefore('?') }
+        return raw.split('/').filter { it.isNotBlank() }
+    }
+    /** Último pedaço sem extensão com cara de id (/stream/abcdef123456, /files/abcd1234efgh, /media/8f3a2b1c9d77). */
+    fun noExtIdPath(url: String): Boolean {
+        val last = segments(url).lastOrNull() ?: return false
+        return '.' !in last && ID_SEG.matches(last) && !QUALITY_SEG.matches(last)
+    }
+    /** Lista HLS/DASH de nome genérico dentro de uma pasta com id (…/abc123/index.m3u8, …/v/9981/master.m3u8). */
+    private fun manifestInIdDir(url: String): Boolean {
+        val seg = segments(url)
+        if (seg.isEmpty() || !GENERIC_MANIFEST.matches(seg.last())) return false
+        return seg.dropLast(1).asReversed().filterNot { QUALITY_SEG.matches(it) }.take(2).any { DIR_ID.matches(it) && !(it.length == 4 && it.startsWith("20") && it.all(Char::isDigit)) }
+    }
+    /**
+     * O CAMINHO já diz qual é o vídeo: arquivo com nome próprio, pasta com id antes de index/master.m3u8, ou último pedaço
+     * com cara de id. Aí a query (fora parâmetro de id) é sessão/assinatura e não entra na identidade.
+     */
+    fun pathIdentifies(url: String): Boolean = fileIdentifies(url) || noExtIdPath(url) || manifestInIdDir(url)
+
     fun mediaDir(url: String): String {
         var d = stripQueryNoParams(url).substringBeforeLast('/')
         while (DIR_QUALITY.containsMatchIn(d)) {
@@ -147,19 +172,12 @@ object MediaIdentity {
         return d
     }
 
+    /** Parâmetros que identificam o vídeo ("?a=1&b=2" ou ""), pela regra de [DupKeys.keptQuery]. */
     fun mediaIdQuery(url: String): String {
-        if (fileIdentifies(url)) return ""
         val q = url.substringBefore('#').substringAfter('?', "")
         if (q.isBlank()) return ""
-        // parâmetros de id conhecidos (como antes) + qualquer outro que não seja rastreio/assinatura/tempo/qualidade.
-        // Antes "media?u=A" e "media?u=B" (nome de parâmetro desconhecido) viravam a MESMA chave: vídeos diferentes sumiam.
-        val idParts = q.split('&').filter { part ->
-            val k = part.substringBefore('=').lowercase()
-            part.isNotBlank() && '=' in part && part.substringAfter('=').isNotBlank() && k in ID_QUERY
-        }.map { it.lowercase() }
-        val other = DupKeys.keptQuery(q).split('&').filter { it.isNotBlank() && it.substringBefore('=') !in ID_QUERY }.map { it.lowercase() }
-        val ps = (idParts + other).distinct().sorted()
-        return if (ps.isEmpty()) "" else "?" + ps.joinToString("&")
+        val k = DupKeys.keptQuery(q, pathIdentifies(url)).lowercase()
+        return if (k.isEmpty()) "" else "?$k"
     }
 
     fun keys(f: Found): List<String> {
@@ -173,7 +191,7 @@ object MediaIdentity {
         if (media.isNotBlank()) out += if ('?' in media) "m:$media" else "m:$media$pq"
         val page = canonicalPage(f.page)
         val rawStem = fileStem(f.url)
-        val byFile = fileIdentifies(f.url)
+        val byFile = fileIdentifies(f.url) || noExtIdPath(f.url)
         if (page.isNotBlank() && byFile) out += "ps:$page|$rawStem"
         if (byFile && rawStem.length >= 8) out += "s:$rawStem"
         if ((Extract.isHls(f.url) || Extract.isDash(f.url)) && !usefulStem(rawStem)) {
@@ -206,9 +224,13 @@ object MediaIdentity {
         }
     }
 
-    private fun stripQueryNoParams(url: String): String = try {
+    /** KVS: /get_file/<n>/<hash da sessão>/… — o hash muda a cada visita; o resto do caminho é o vídeo. */
+    private val KVS_HASH = Regex("""(?i)/get_file/\d+/[0-9a-f]{32}/""")
+    private fun stripQueryNoParams(url: String): String = KVS_HASH.replace(stripQueryNoParams0(url), "/get_file/")
+    private fun stripQueryNoParams0(url: String): String = try {
         val x = URI(url.trim().substringBefore('#').replace(" ", "%20"))
-        val host = (x.host ?: "").lowercase().removePrefix("www.").removePrefix("m.")
+        // servidor do googlevideo (rr3---sn-….googlevideo.com) muda a cada visita; o vídeo é o id= da query
+        val host = (x.host ?: "").lowercase().removePrefix("www.").removePrefix("m.").let { if (it.endsWith(".googlevideo.com")) "googlevideo.com" else it }
         val path = (try { URLDecoder.decode(x.rawPath ?: "", "UTF-8") } catch (_: Exception) { x.rawPath ?: "" }).trimEnd('/')
         host + path.lowercase()
     } catch (_: Exception) {

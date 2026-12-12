@@ -105,7 +105,7 @@ object Sent {
         val cm = MediaIdentity.canonicalMedia(f.url)
         k += if ('?' in cm) "c:$cm" else "c:$cm$pq"
         val stem = MediaIdentity.fileStem(f.url)
-        if (MediaIdentity.fileIdentifies(f.url) && stem.length >= 8) k += "s:" + stem
+        if ((MediaIdentity.fileIdentifies(f.url) || MediaIdentity.noExtIdPath(f.url)) && stem.length >= 8) k += "s:" + stem
         k += bunkrKeys(f.url)
         if (Bunkr.applies(f)) k += bunkrKeys(f.page)
         if (norm(f.url) == norm(f.page) || f.kind == Kind.MEGA) {
@@ -128,7 +128,7 @@ object Sent {
         val stem = MediaIdentity.fileStem(f.url)
         if (media.isBlank()) return false
         if (media in canonIdx) return true
-        return MediaIdentity.fileIdentifies(f.url) && stem.length >= 8 && stem in stemIdx
+        return (MediaIdentity.fileIdentifies(f.url) || MediaIdentity.noExtIdPath(f.url)) && stem.length >= 8 && stem in stemIdx
     }
 
     /** Grava depois do envio com sucesso (chaves do item + chaves extras: página do card, hash do arquivo). */
@@ -160,7 +160,7 @@ object Sent {
 
     /** Chave "p:" da página no formato novo (com o id da query); sem query é igual ao formato antigo. */
     fun pageKey(page: String): String {
-        val pq = DupKeys.keptQuery(page.substringBefore('#').substringAfter('?', "")).lowercase()
+        val pq = DupKeys.keptQuery(page.substringBefore('#').substringAfter('?', ""), MediaIdentity.pathIdentifies(page)).lowercase()
         return "p:" + norm(page) + (if (pq.isEmpty()) "" else "?$pq")
     }
 

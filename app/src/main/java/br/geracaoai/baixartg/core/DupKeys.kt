@@ -30,18 +30,25 @@ object DupKeys {
     )
 
     /**
-     * Nomes curtos/genéricos que às vezes são rastreio/tempo e às vezes SÃO o id do vídeo (watch.php?s=123, play?key=abc,
-     * view?t=55). Só são jogados fora quando sobra outro parâmetro que identifica o vídeo; sozinhos, ficam (na dúvida,
-     * vídeos diferentes não viram "o mesmo").
+     * Nomes curtos/genéricos que às vezes SÃO o id do vídeo (watch.php?s=123, play?key=abc, player.php?src=clip7).
+     * Só servem de DESEMPATE: quando não há parâmetro de id e o caminho não identifica o vídeo.
      */
-    private val AMBIGUOUS = setOf("s", "t", "ts", "time", "start", "end", "key", "src", "source", "q", "e", "st", "h", "w", "dl", "from", "via")
-    /** Nome que diz claramente que é assinatura/validade (wmsAuthSign, hdnts, X-Amz-Signature, policy…). */
+    private val AMBIGUOUS = setOf("s", "t", "ts", "time", "start", "end", "key", "src", "source", "q", "h", "w", "dl", "from", "via")
+    /**
+     * Assinatura/sessão/validade conhecidas: NUNCA são identidade (o mesmo vídeo ganha valores novos a cada visita).
+     * Inclui o link seguro do nginx/KVS (st=, e=), CDNs (__gda__, hdnts, hdnea, Key-Pair-Id, Policy, verify, ttl…) e os
+     * parâmetros de sessão do googlevideo.
+     */
+    private val SESSION = setOf("st", "e", "exp", "expire", "expires", "expiry", "ttl", "token", "tok", "sig", "lsig", "signature", "__gda__",
+        "hdnts", "hdnea", "policy", "key-pair-id", "key_pair_id", "verify", "rnd", "rand", "random", "nocache", "cb", "ei", "ip", "ipbits",
+        "sparams", "lmt", "mm", "mn", "ms", "mv", "mvi", "pl", "initcwndbps", "requiressl", "ratebypass", "dur", "gir", "clen", "cdn", "edge", "node", "server")
+    /** Nome que diz claramente que é assinatura/validade (wmsAuthSign, X-Amz-Signature, auth_key…). */
     private val SIGN_NAME = Regex("""(?i)(?:sign|auth|token|expire|hmac|policy|credential|nonce|session|signature|^sig$|^hash$)""")
 
     fun isNoiseParam(name: String): Boolean {
         val n = name.lowercase()
         if (n in AMBIGUOUS) return false
-        return n in NOISE || n.startsWith("utm_") || n.startsWith("x-amz-") || n.startsWith("x-goog-") || n.startsWith("pk_") || n.startsWith("mtm_") || SIGN_NAME.containsMatchIn(n)
+        return n in SESSION || n in NOISE || n.startsWith("utm_") || n.startsWith("x-amz-") || n.startsWith("x-goog-") || n.startsWith("pk_") || n.startsWith("mtm_") || SIGN_NAME.containsMatchIn(n)
     }
 
     /** Carimbo de tempo (segundos ou milissegundos desde 2017+): nunca é id de vídeo fora de um parâmetro de id. */
@@ -50,6 +57,7 @@ object DupKeys {
     private val QUALITY_VAL = Regex("""(?i)^(?:(?:144|240|360|480|540|576|720|1080|1440|2160)p?|hd|sd|fhd|uhd|4k|low|high|medium)$""")
     /** Valor longo que pode ser assinatura (hexa/base64) — ou o id do vídeo (stream.php?f=<hash>). */
     private val TOKEN_VAL = Regex("""^(?:[A-Za-z0-9+/=_\-.~%]{40,}|[0-9a-fA-F]{24,})$""")
+    private val HEX16 = Regex("""^[0-9a-fA-F]{16,}$""")
 
     /**
      * URL normalizada: esquema https, host minúsculo sem www./m., sem porta padrão, sem fragmento, sem barra final,
@@ -60,37 +68,47 @@ object DupKeys {
         val host = (x.host ?: "").lowercase().removePrefix("www.").removePrefix("m.").removePrefix("mobile.")
         val port = if (x.port > 0 && x.port != 80 && x.port != 443) ":${x.port}" else ""
         val path = (try { URLDecoder.decode((x.rawPath ?: "").replace("+", "%2B"), "UTF-8") } catch (_: Exception) { x.rawPath ?: "" }).trimEnd('/')
-        val q = keptQuery(x.rawQuery ?: "")
+        val q = keptQuery(x.rawQuery ?: "", MediaIdentity.pathIdentifies(u))
         "https://$host$port$path" + (if (q.isEmpty()) "" else "?$q")
     } catch (_: Exception) { u.trim().substringBefore('#') }
 
     /**
-     * Parâmetros que sobram (identificadores), "nome=valor" com nome minúsculo, em ordem.
-     * - id conhecido (id, v, viewkey…): sempre fica;
-     * - rastreio/assinatura claros (utm_*, token, expires, *Sign*…) e carimbo de tempo: sempre saem;
-     * - ambíguos (s, t, key, src, q… ou valor hexa/base64 longo sem nome de assinatura): só saem se sobrar outro
-     *   parâmetro que identifique o vídeo. Antes saíam sempre e "play?key=A"/"play?key=B" viravam o mesmo vídeo.
+     * Parâmetros que identificam o vídeo, "nome=valor" com nome minúsculo, em ordem. Equilíbrio entre os dois erros:
+     * - parâmetro de id (id, v, vid, viewkey, video_id…): SEMPRE fica, e quando existe é o único que conta;
+     * - assinatura/sessão/validade (st, e, exp, token, sig, __gda__, hdnts, h=<hexa>…), rastreio, carimbo de tempo e
+     *   valor de qualidade: NUNCA ficam;
+     * - [pathIdentifies] (o caminho já diz qual é o vídeo: …/aula-3.mp4, …/abc123/index.m3u8, /stream/abcdef123456):
+     *   nada mais fica (o resto é sessão);
+     * - senão (script/nome genérico: get_video.php, /play, player.php): os outros parâmetros ficam; os ambíguos
+     *   (s, t, key, src, q…, hexa/base64 longo) só se não sobrar nenhum outro — desempate.
      */
-    fun keptQuery(rawQuery: String): String {
-        val keep = ArrayList<String>(); val weak = ArrayList<String>()
+    fun keptQuery(rawQuery: String, pathIdentifies: Boolean = false): String {
+        val ids = ArrayList<String>(); val keep = ArrayList<String>(); val weak = ArrayList<String>()
         for (part in rawQuery.split('&')) {
             if (part.isBlank()) continue
             val n = part.substringBefore('=').lowercase()
             val v = part.substringAfter('=', "")
             if (n.isBlank() || v.isBlank()) continue
             when {
-                isIdName(n) -> keep += "$n=$v"
+                isIdName(n) -> ids += "$n=$v"
                 isNoiseParam(n) -> {}
+                n == "h" && HEX16.matches(v) -> {}
                 TIMESTAMP.matches(v) || QUALITY_VAL.matches(v) -> {}
                 n in AMBIGUOUS || TOKEN_VAL.matches(v) -> weak += "$n=$v"
                 else -> keep += "$n=$v"
             }
         }
-        return keep.ifEmpty { weak }.sorted().joinToString("&")
+        val out = when {
+            ids.isNotEmpty() -> ids
+            pathIdentifies -> emptyList()
+            else -> keep.ifEmpty { weak }
+        }
+        return out.sorted().joinToString("&")
     }
 
-    private val ID_NAMES = setOf("id", "v", "vid", "video", "video_id", "videoid", "viewkey", "file", "file_id", "fileid", "media", "media_id", "mediaid", "mid", "clip", "clip_id", "item", "item_id", "post", "post_id", "slug", "code", "asset", "asset_id", "episode", "ep", "docid", "p")
-    private fun isIdName(n: String) = n in ID_NAMES
+    private val ID_NAMES = setOf("id", "v", "vid", "video", "video_id", "videoid", "viewkey", "file", "file_id", "fileid", "media", "media_id", "mediaid", "mid", "pid", "cid",
+        "clip", "clip_id", "item", "item_id", "post", "post_id", "slug", "code", "asset", "asset_id", "episode", "ep", "docid", "p")
+    fun isIdName(n: String) = n.lowercase() in ID_NAMES
 
     // ---------------- id do vídeo no site ----------------
     private val YT = Regex("""(?:youtube\.com/(?:watch\?(?:.*&)?v=|shorts/|embed/|live/|v/)|youtu\.be/|youtube-nocookie\.com/embed/)([A-Za-z0-9_-]{11})""", RegexOption.IGNORE_CASE)
