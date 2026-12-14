@@ -19,7 +19,8 @@ import kotlin.coroutines.resumeWithException
 class TdException(val code: Int, msg: String) : Exception(msg)
 
 /** Resultado final do envio de uma mensagem (sucesso ou falha). */
-class SendResult(val message: TdApi.Message?, val error: TdApi.Error?)
+/** failedId: id local da mensagem que falhou (para ResendMessages); 0 quando enviou. */
+class SendResult(val message: TdApi.Message?, val error: TdApi.Error?, val failedId: Long = 0L)
 
 object Td {
     private lateinit var app: Context
@@ -47,7 +48,7 @@ object Td {
             }
             is TdApi.UpdateFile -> fileUpdates.tryEmit(o.file)
             is TdApi.UpdateMessageSendSucceeded -> sends.getOrPut(o.oldMessageId) { CompletableDeferred() }.complete(SendResult(o.message, null))
-            is TdApi.UpdateMessageSendFailed -> sends.getOrPut(o.oldMessageId) { CompletableDeferred() }.complete(SendResult(null, o.error))
+            is TdApi.UpdateMessageSendFailed -> sends.getOrPut(o.oldMessageId) { CompletableDeferred() }.complete(SendResult(null, o.error, o.message?.id ?: 0L))
             is TdApi.UpdateOption -> if (o.name == "is_premium") isPremium.value = (o.value as? TdApi.OptionValueBoolean)?.value == true
             else -> {}
         }

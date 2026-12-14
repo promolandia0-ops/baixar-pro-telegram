@@ -26,6 +26,9 @@
     <service android:name=".core.DedupeService" android:foregroundServiceType="dataSync|specialUse" android:exported="false">
       <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Apagar mensagens repetidas confirmadas pelo usuário."/>
     </service>
+    <service android:name=".core.GroupCopyService" android:foregroundServiceType="dataSync|specialUse" android:exported="false">
+      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Copiar as mídias de um grupo do Telegram para um tópico escolhido pelo usuário (continua com a tela apagada)."/>
+    </service>
     <receiver android:name=".core.BootReceiver" android:exported="true">
       <intent-filter>
         <action android:name="android.intent.action.BOOT_COMPLETED"/>

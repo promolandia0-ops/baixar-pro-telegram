@@ -67,8 +67,12 @@ fun MainShell(shared: MutableState<String?>, openTab: MutableState<String?>) {
     val active = items.count { it.st == St.DOWN || it.st == St.UP }
 
     var dedupe by rememberSaveable { mutableStateOf(false) }
+    var groupCopy by rememberSaveable { mutableStateOf(false) }
     // toque na notificação da fila: abre a aba Fila (antes o extra "tab" era ignorado)
-    LaunchedEffect(openTab.value) { if (openTab.value == "queue") { settings = false; dedupe = false; goTab(Tab.QUEUE); openTab.value = null } }
+    LaunchedEffect(openTab.value) { if (openTab.value == "queue") { settings = false; dedupe = false; groupCopy = false; goTab(Tab.QUEUE); openTab.value = null } }
+    // toque na notificação do "Salvar grupo inteiro"
+    LaunchedEffect(openTab.value) { if (openTab.value == "grupo") { settings = false; dedupe = false; groupCopy = true; openTab.value = null } }
+    if (groupCopy) { GroupCopyScreen { groupCopy = false }; return }
     if (dedupe) { BackHandler { dedupe = false }; DedupeScreen { dedupe = false }; return }
     if (settings) { BackHandler { settings = false }; SettingsScreen({ settings = false }) { settings = false; dedupe = true }; return }
     Scaffold(
@@ -76,7 +80,8 @@ fun MainShell(shared: MutableState<String?>, openTab: MutableState<String?>) {
             if (tab != Tab.BROWSER) TopAppBar(title = {
                 Column { Text(tab.label, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
                     Text("Baixar pro Telegram", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) } },
-                actions = { IconButton({ dedupe = true }) { Icon(Icons.Rounded.DeleteSweep, "Limpar repetidos") }
+                actions = { IconButton({ groupCopy = true }) { Icon(Icons.Rounded.CopyAll, "Salvar grupo inteiro") }
+                    IconButton({ dedupe = true }) { Icon(Icons.Rounded.DeleteSweep, "Limpar repetidos") }
                     IconButton({ settings = true }) { Icon(Icons.Rounded.Settings, "Configurações") } },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background))
         },
@@ -103,7 +108,7 @@ fun MainShell(shared: MutableState<String?>, openTab: MutableState<String?>) {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     AnimatedContent(tab, transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "tab") { t ->
                         when (t) {
-                            Tab.HOME -> HomeTab(homeText) { goTab(Tab.QUEUE) }
+                            Tab.HOME -> HomeTab(homeText, onGroupCopy = { groupCopy = true }) { goTab(Tab.QUEUE) }
                             Tab.BROWSER -> {}
                             Tab.SITE -> SiteTab { goTab(Tab.QUEUE) }
                             Tab.PAGE -> PageTab()
@@ -222,12 +227,25 @@ private val listPad = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bott
 // ---------------- Início ----------------
 
 @Composable
-fun HomeTab(text: MutableState<String>, goQueue: () -> Unit) {
+fun HomeTab(text: MutableState<String>, onGroupCopy: () -> Unit = {}, goQueue: () -> Unit) {
     val phase by Jobs.phase.collectAsState(); val busy = phase == Phase.CRAWLING || phase == Phase.RUNNING
     val magnets = remember(text.value) { br.geracaoai.baixartg.core.Magnet.achar(text.value) }
     val links = remember(text.value) { Jobs.parseLinks(text.value.replace(Regex("""magnet:\?[^\s"'<>]+""", RegexOption.IGNORE_CASE), " ")) }
     val ctxHome = androidx.compose.ui.platform.LocalContext.current
     LazyColumn(Modifier.fillMaxSize(), contentPadding = listPad, verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        // Salvar grupo inteiro: copia todas as mídias de um grupo/canal para um tópico de um grupo seu
+        item {
+            OutlinedCard(Modifier.fillMaxWidth().clickable(onClick = onGroupCopy), shape = MaterialTheme.shapes.medium) {
+                Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.CopyAll, null, tint = MaterialTheme.colorScheme.primary); Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("Salvar grupo inteiro", style = MaterialTheme.typography.titleSmall)
+                        Text("Copia todas as fotos e vídeos de um grupo do Telegram para um tópico do seu grupo.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Icon(Icons.Rounded.ChevronRight, null)
+                }
+            }
+        }
         // Atalho só para o X/Twitter: cola o link do post e baixa o vídeo direto (sem login)
         item {
             var xLink by rememberSaveable { mutableStateOf("") }

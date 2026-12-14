@@ -117,5 +117,6 @@ class PipeService : Service() {
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(c: Context, i: Intent) {
         if (Pipeline.hasWork()) PipeService.start(c, special = true)
+        if (GroupCopy.hasWork()) GroupCopyService.start(c)   // "Salvar grupo inteiro" que estava rodando
     }
 }

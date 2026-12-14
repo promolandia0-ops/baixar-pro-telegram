@@ -53,6 +53,7 @@ class MainActivity : ComponentActivity() {
         askBackgroundPermissions()
         br.geracaoai.baixartg.core.Pipeline.start()
         br.geracaoai.baixartg.core.Dedupe.resumeDelete()   // retoma a fila salva (app aberto = pode iniciar o serviço)
+        br.geracaoai.baixartg.core.GroupCopy.resumeIfNeeded()   // "Salvar grupo inteiro" interrompido: continua de onde parou
         setContent {
             val dark = isSystemInDarkTheme()
             AppTheme(dark) { Surface(color = MaterialTheme.colorScheme.background) { Root(shared, openTab) } }
