@@ -31,6 +31,28 @@ object AdBlock {
         """(?i)(?:/ads?/|/adserver|/adsbygoogle|/advert|/banners?/|/popunder|/popup[s_-]|/pop\.js|prebid|/pagead/|googlesyndication|doubleclick|/ad[sx]?\.js|/ad_?banner|/adframe|/adview|/vast[./?]|/vpaid|/sponsor|/tracking/|/beacon[./?]|/pixel[./?]|/interstitial|clickunder|onclick(?:ads|mega)|/afr\.php|/ajs\.php|/pu\.js|/tag\.min\.js\?|/sw-ads)""")
     private val NEVER = Regex("""(?i)(onrender\.com|telegram\.org|mega\.nz|mega\.co\.nz)""")
 
+    /**
+     * Serviços de verificação de idade: NUNCA bloquear (scripts, XHR, iframe e redirecionamentos).
+     * O AgeVerif e afins rodam em outro domínio e devolvem um token (JWT); se o AdBlock cortar
+     * qualquer pedaço desse vaivém, o token "expira" e a verificação do usuário não passa.
+     * Isto é o contrário de burlar: é deixar a verificação funcionar.
+     */
+    private val VERIFICADORES_IDADE = setOf(
+        "ageverif.com", "ageverify.com", "age-verification.com", "ageverification.com",
+        "verifymyage.com", "avsecure.com", "yoti.com", "privately.eu",
+        "veriff.com", "jumio.com", "ondato.com", "withpersona.com", "persona.com", "idverse.com",
+    )
+    fun isVerificadorIdade(host0: String): Boolean {
+        val h = host0.lowercase().trimEnd('.')
+        if (h.contains("ageverif") || h.contains("age-verif") || h.contains("ageverify") || h.contains("verifymyage")) return true
+        var cur = h
+        while (true) {
+            if (cur in VERIFICADORES_IDADE) return true
+            val i = cur.indexOf('.'); if (i < 0) return false
+            cur = cur.substring(i + 1); if (!cur.contains('.')) return false
+        }
+    }
+
     fun init(c: Context) {
         Thread {
             try {
@@ -65,6 +87,7 @@ object AdBlock {
         if (NEVER.containsMatchIn(url)) return false
         if (Extract.mediaKindOf(url) != null || Extract.isVideoUrl(url)) return false   // nunca bloqueia stream de vídeo
         val host = try { android.net.Uri.parse(url).host ?: return false } catch (_: Exception) { return false }
+        if (isVerificadorIdade(host)) return false   // verificação de idade: nunca bloquear
         val pageHost = pageUrl?.let { try { android.net.Uri.parse(it).host } catch (_: Exception) { null } }
         val firstParty = pageHost != null && base(host) == base(pageHost)
         if (!firstParty && isAdHost(host)) return true
@@ -83,6 +106,7 @@ object AdBlock {
         if (sch != "http" && sch != "https") return sch == "intent" || sch == "market" || enabled && sch !in setOf("about", "data", "blob", "javascript")
         if (!enabled || hasGesture) return false
         val host = try { android.net.Uri.parse(target).host ?: return false } catch (_: Exception) { return false }
+        if (isVerificadorIdade(host)) return false   // deixa ir/voltar da verificação de idade
         val cur = currentPage?.let { try { android.net.Uri.parse(it).host } catch (_: Exception) { null } } ?: return false
         if (base(host) == base(cur)) return false
         if (isRedirect) return isAdHost(host)
