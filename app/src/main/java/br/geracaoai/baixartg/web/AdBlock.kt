@@ -120,7 +120,15 @@ object AdBlock {
       ['touchstart','touchend','mousedown','click','pointerdown'].forEach(function(ev){try{document.addEventListener(ev,function(){lastTap=Date.now()},true)}catch(e){}});
       try{
         var fake={closed:false,close:function(){},focus:function(){},blur:function(){},postMessage:function(){},location:{href:''},document:{write:function(){},close:function(){}}};
+        var oOpen=window.open;
+        // verificação de idade/identidade (AgeVerif, Yoti...): precisa de JANELA DE VERDADE com window.opener
+        // (senão: "Parent window not found"). Quem decide o que fazer com ela é o onCreateWindow do app.
+        var VER=/ageverif|age-verif|verifymyage|(^|\.)(avsecure\.com|yoti\.com|privately\.eu|veriff\.com|jumio\.com|ondato\.com|withpersona\.com|persona\.com|idverse\.com)$/i;
         var nOpen=function(u){
+          var v=null;try{v=u?new URL(u,location.href):null}catch(e){}
+          if(v&&VER.test(v.hostname))return oOpen.apply(window,arguments);
+          // janela em branco aberta logo após um toque (o site põe o endereço depois): vai para o onCreateWindow
+          if((!u||String(u)==='about:blank')&&Date.now()-lastTap<1200)return oOpen.apply(window,arguments);
           // aberto por toque: segue na mesma aba; sem toque (pop-up/popunder): ignora
           if(u&&Date.now()-lastTap<1200){try{var a=new URL(u,location.href);if(/^https?:$/.test(a.protocol)){location.href=a.href;return window}}catch(e){}}
           return fake};

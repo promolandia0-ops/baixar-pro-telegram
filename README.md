@@ -4,6 +4,10 @@ App Android: cole o link de um site → o app percorre o site (mesmo domínio, p
 
 Build: `./gradlew assembleRelease` (keystore em `keystore/`, fora do git).
 
+## 1.14.4
+- **Causa real do "Parent window not found" (AgeVerif)**: o bloqueador de pop-ups do Navegador trocava o `window.open` da página e, depois de um toque, abria o endereço **na mesma aba**: a verificação abria sem a "janela mãe" (`window.opener`). Agora os serviços de verificação (AgeVerif, Yoti, Veriff etc.) usam o `window.open` original, viram uma janela de verdade por cima do site (com câmera e envio de arquivo) e falam com o site normalmente. Pop-ups de anúncio continuam bloqueados.
+- A janela de verificação já nasce com JavaScript, armazenamento e cookies ligados.
+
 ## 1.14.3
 - **Verificação de idade abre de verdade**: o AgeVerif abre a janela um instante depois do toque (prepara a sessão antes); o WebView e o bloqueador de pop-ups barravam essa janela "sem toque", e o site caía na própria aba ("Parent window not found"). Agora janelas de serviços de verificação sempre abrem por cima do site; pop-ups de anúncio sem toque continuam barrados (são descartados).
 

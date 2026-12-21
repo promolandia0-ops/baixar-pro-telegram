@@ -725,6 +725,12 @@ fun BrowserScreen(visible: Boolean = true, onLeaveTab: () -> Unit = {}, onUse: (
                     if (href != null && !BrowserMedia.isVerifier(href)) { view.loadUrl(href); return false }
                     val tr = resultMsg?.obj as? WebView.WebViewTransport ?: return false
                     val tmp = WebView(view.context)
+                    // configurado ANTES de nascer: JS/armazenamento/cookies valem já no 1º documento da verificação
+                    try {
+                        tmp.settings.javaScriptEnabled = true; tmp.settings.domStorageEnabled = true
+                        tmp.settings.mediaPlaybackRequiresUserGesture = false; tmp.settings.userAgentString = Net.userAgent
+                        CookieManager.getInstance().setAcceptThirdPartyCookies(tmp, true)
+                    } catch (_: Exception) {}
                     var tmpGone = false
                     var asPopup = false
                     fun dropTmp() { if (tmpGone || asPopup) return; tmpGone = true; try { tmp.stopLoading(); tmp.destroy() } catch (_: Exception) {} }
