@@ -4,6 +4,9 @@ App Android: cole o link de um site → o app percorre o site (mesmo domínio, p
 
 Build: `./gradlew assembleRelease` (keystore em `keystore/`, fora do git).
 
+## 1.14.1
+- **Verificação no Navegador não trava mais**: o Navegador agora abre a **câmera** (selfie) e o **seletor de arquivos** (foto do documento) quando o site pede. Antes o WebView não tinha esse suporte e a verificação feita por você ficava parada. A câmera só é liberada depois que você toca em **Permitir** (o app mostra qual site pediu).
+
 ## 1.9.45
 - **Volta para a 1.9.33** (a versão da madrugada de 25/11), sem nenhuma mudança: só o número subiu para instalar por cima da 1.9.43/1.9.44.
 

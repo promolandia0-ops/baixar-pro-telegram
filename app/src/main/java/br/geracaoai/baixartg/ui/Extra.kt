@@ -73,6 +73,17 @@ object TapPlay {
 }catch(e){return -1}})()"""
 }
 
+/**
+ * Câmera e envio de arquivo no Navegador: verificações de idade/identidade que VOCÊ faz (selfie, foto do documento)
+ * travavam porque o WebView não tinha como abrir a câmera nem o seletor de arquivos.
+ * A tela atual registra aqui como pedir isso; o WebView (que sobrevive entre telas) chama por aqui.
+ */
+object BrowserMedia {
+    @Volatile var pickFile: ((android.content.Intent) -> Boolean)? = null
+    @Volatile var askCamera: ((android.webkit.PermissionRequest) -> Unit)? = null
+    @Volatile var fileCb: android.webkit.ValueCallback<Array<android.net.Uri>>? = null
+}
+
 object BrowserRuntime {
     @Volatile var web: WebView? = null
         private set
@@ -160,6 +171,25 @@ fun BrowserScreen(visible: Boolean = true, onLeaveTab: () -> Unit = {}, onUse: (
     var progress by remember { mutableIntStateOf(0) }
     var canBack by remember { mutableStateOf(BrowserRuntime.web?.canGoBack() == true) }; var canFwd by remember { mutableStateOf(BrowserRuntime.web?.canGoForward() == true) }
     var ask by remember { mutableStateOf(false) }
+    // --- câmera / arquivo para verificações feitas por você no site ---
+    var camReq by remember { mutableStateOf<android.webkit.PermissionRequest?>(null) }
+    val filePicker = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()) { res ->
+        val cb = BrowserMedia.fileCb; BrowserMedia.fileCb = null
+        cb?.onReceiveValue(android.webkit.WebChromeClient.FileChooserParams.parseResult(res.resultCode, res.data))
+    }
+    val camPerm = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions()) { res ->
+        val req = camReq; camReq = null
+        if (req != null) {
+            val ok = res.values.all { it }
+            try { if (ok) req.grant(req.resources.filter { it == android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE || it == android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE }.toTypedArray()) else req.deny() } catch (_: Exception) {}
+        }
+    }
+    var camAsk by remember { mutableStateOf<android.webkit.PermissionRequest?>(null) }
+    DisposableEffect(Unit) {
+        BrowserMedia.pickFile = { i -> try { filePicker.launch(i); true } catch (_: Exception) { false } }
+        BrowserMedia.askCamera = { req -> camAsk = req }
+        onDispose { BrowserMedia.pickFile = null; BrowserMedia.askCamera = null }
+    }
     var analyze by remember { mutableStateOf(false) }
     var doctor by remember { mutableStateOf(false) }
     var doctorExample by remember { mutableStateOf<br.geracaoai.baixartg.core.HistEntry?>(null) }
@@ -596,6 +626,23 @@ fun BrowserScreen(visible: Boolean = true, onLeaveTab: () -> Unit = {}, onUse: (
             settings.setSupportMultipleWindows(true); settings.javaScriptCanOpenWindowsAutomatically = false
             webChromeClient = object : WebChromeClient() {
                 override fun onProgressChanged(v: WebView, p: Int) { progress = p; if (p in 30..90 && br.geracaoai.baixartg.web.AdBlock.enabled) v.evaluateJavascript(br.geracaoai.baixartg.web.AdBlock.COSMETIC_JS) { } }
+                /** O site pediu a câmera (ex.: selfie da verificação): o app pergunta a você antes de liberar. */
+                override fun onPermissionRequest(request: android.webkit.PermissionRequest) {
+                    val wanted = request.resources.any { it == android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE || it == android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE }
+                    val ask = BrowserMedia.askCamera
+                    if (!wanted || ask == null) { try { request.deny() } catch (_: Exception) {}; return }
+                    post { ask(request) }
+                }
+                override fun onPermissionRequestCanceled(request: android.webkit.PermissionRequest) { }
+                /** O site pediu um arquivo (ex.: foto do documento): abre o seletor do Android. */
+                override fun onShowFileChooser(v: WebView, cb: android.webkit.ValueCallback<Array<android.net.Uri>>, params: FileChooserParams): Boolean {
+                    BrowserMedia.fileCb?.onReceiveValue(null)
+                    BrowserMedia.fileCb = cb
+                    val pick = BrowserMedia.pickFile
+                    val ok = pick != null && try { pick(params.createIntent()) } catch (_: Exception) { false }
+                    if (!ok) { BrowserMedia.fileCb = null; cb.onReceiveValue(null) }
+                    return true
+                }
                 /** target=_blank / window.open após toque: abre na MESMA aba. Sem toque do usuário: pop-up bloqueado. */
                 override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message?): Boolean {
                     if (!isUserGesture && br.geracaoai.baixartg.web.AdBlock.enabled) return false
@@ -667,6 +714,21 @@ fun BrowserScreen(visible: Boolean = true, onLeaveTab: () -> Unit = {}, onUse: (
         confirmButton = { TextButton({ ask = false; CookieManager.getInstance().flush(); onUse(current, false) }) { Text("Filtrar") } },
         dismissButton = { TextButton({ ask = false; CookieManager.getInstance().flush(); onUse(current, true) }) { Text("Varrer tudo") } })
     if (analyze) SiteAnalyzeDialog(current, web) { analyze = false }
+    camAsk?.let { req ->
+        val host = try { java.net.URI(req.origin?.toString() ?: "").host ?: "este site" } catch (_: Exception) { "este site" }
+        AlertDialog(onDismissRequest = { try { req.deny() } catch (_: Exception) {}; camAsk = null }, icon = { Icon(Icons.Rounded.CameraAlt, null) },
+            title = { Text("Liberar a câmera?") },
+            text = { Text("$host quer usar a câmera (por exemplo, para a selfie da verificação). Só libere se foi você que começou a verificação.") },
+            confirmButton = { TextButton({
+                camAsk = null; camReq = req
+                val perms = buildList {
+                    if (req.resources.contains(android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE)) add(android.Manifest.permission.CAMERA)
+                    if (req.resources.contains(android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE)) add(android.Manifest.permission.RECORD_AUDIO)
+                }.toTypedArray()
+                camPerm.launch(perms)
+            }) { Text("Permitir") } },
+            dismissButton = { TextButton({ try { req.deny() } catch (_: Exception) {}; camAsk = null }) { Text("Negar") } })
+    }
     if (doctor) VideoDoctorDialog(web, current,
         tapPlay = { web?.evaluateJavascript(TapPlay.JS) { }; startNetPoll() },
         collect = { BrowserDetect.fullCollect = true; scheduleCollect(0) }, example = doctorExample) { doctor = false; doctorExample = null }

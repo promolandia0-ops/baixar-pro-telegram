@@ -5,7 +5,7 @@ name: Build APK
 
 on:
   push:
-    branches: [ build, ccr-f1bf92dd-we61zz ]
+    branches: [ build, ccr-f1bf92dd-we61zz, ccr-276aa196-tm37py ]
   workflow_dispatch:
 
 permissions:
