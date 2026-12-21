@@ -39,6 +39,8 @@ import br.geracaoai.baixartg.core.*
 import br.geracaoai.baixartg.web.WebCookies
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
 import kotlinx.coroutines.withContext
 
 private val collectScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Default)
@@ -846,6 +848,67 @@ fun LoggedAccountsGroup() {
         OutlinedButton({ WebCookies.clearAll { list = emptyList() }; list = emptyList() }, Modifier.fillMaxWidth(), enabled = list.isNotEmpty(), shape = MaterialTheme.shapes.medium,
             colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Icon(Icons.Rounded.DeleteSweep, null); Spacer(Modifier.width(8.dp)); Text("Sair de todas") }
     }
+}
+
+/**
+ * "Qual IA gerou?": lê os metadados de uma foto/vídeo do celular, sem internet, e mostra só TEXTO
+ * (a imagem nunca aparece nem é enviada). Dá para copiar e mandar para quem quiser analisar.
+ */
+@Composable
+fun MetadataGroup() {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val scope = rememberCoroutineScope()
+    var report by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    val pick = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        busy = true; report = ""
+        scope.launch {
+            report = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                try {
+                    val cr = ctx.contentResolver
+                    val size = try { cr.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L } catch (_: Exception) { -1L }
+                    // arquivo grande (vídeo): começo + fim, onde ficam os metadados; o resto é só imagem/som
+                    val bytes = cr.openInputStream(uri)?.use { ins ->
+                        if (size in 1..(64L shl 20)) ins.readBytes()
+                        else {
+                            val head = ByteArray(32 shl 20).let { b -> val n = ins.readNBytesCompat(b); b.copyOf(n) }
+                            if (size > (48L shl 20)) { try { ins.skip(size - head.size - (16L shl 20)) } catch (_: Exception) {} }
+                            head + ByteArray(16 shl 20).let { b -> val n = ins.readNBytesCompat(b); b.copyOf(n) }
+                        }
+                    } ?: ByteArray(0)
+                    if (bytes.isEmpty()) "Não consegui abrir o arquivo."
+                    else br.geracaoai.baixartg.core.MetaRead.report(br.geracaoai.baixartg.core.MetaRead.read(bytes))
+                } catch (e: Exception) { "Não consegui ler: ${e.javaClass.simpleName}" }
+            }
+            busy = false
+        }
+    }
+    SettingsGroup("Qual IA gerou? (metadados)", Icons.Rounded.ManageSearch) {
+        Text("Escolha uma foto ou vídeo ORIGINAL (de preferência o arquivo baixado do site, sem editar). O app lê os metadados aqui no celular, sem internet, e mostra só texto: a imagem não aparece e não é enviada.",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Button({ pick.launch(arrayOf("image/*", "video/*")) }, Modifier.fillMaxWidth(), enabled = !busy, shape = MaterialTheme.shapes.medium) {
+            if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) else Icon(Icons.Rounded.ManageSearch, null)
+            Spacer(Modifier.width(8.dp)); Text(if (busy) "Lendo…" else "Escolher foto ou vídeo")
+        }
+        if (report.isNotBlank()) {
+            Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
+                Text(report, Modifier.padding(12.dp).heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+                    style = MaterialTheme.typography.bodySmall, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
+            }
+            OutlinedButton({
+                ctx.getSystemService(android.content.ClipboardManager::class.java)?.setPrimaryClip(android.content.ClipData.newPlainText("metadados", report))
+                android.widget.Toast.makeText(ctx, "Copiado (só o texto, sem a imagem).", android.widget.Toast.LENGTH_SHORT).show()
+            }, Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium) { Icon(Icons.Rounded.ContentCopy, null); Spacer(Modifier.width(8.dp)); Text("Copiar resultado") }
+        }
+    }
+}
+
+/** Lê até encher [b] (InputStream.readNBytes só existe a partir do Android 13). */
+private fun java.io.InputStream.readNBytesCompat(b: ByteArray): Int {
+    var n = 0
+    while (n < b.size) { val r = read(b, n, b.size - n); if (r < 0) break; n += r }
+    return n
 }
 
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)

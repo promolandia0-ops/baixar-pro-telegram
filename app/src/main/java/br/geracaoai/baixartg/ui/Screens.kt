@@ -905,6 +905,7 @@ fun SettingsScreen(onClose: () -> Unit, onDedupe: () -> Unit = {}) {
                 Button(onDedupe, Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium) { Icon(Icons.Rounded.DeleteSweep, null); Spacer(Modifier.width(8.dp)); Text("Limpar repetidos das Mensagens Salvas") }
             }
             LoggedAccountsGroup()
+            MetadataGroup()
             SettingsGroup("Histórico", Icons.Rounded.History) {
                 val sync by Jobs.syncStatus.collectAsState()
                 var keysN by remember { mutableIntStateOf(Sent.size) }

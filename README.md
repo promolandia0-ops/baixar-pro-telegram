@@ -4,6 +4,9 @@ App Android: cole o link de um site → o app percorre o site (mesmo domínio, p
 
 Build: `./gradlew assembleRelease` (keystore em `keystore/`, fora do git).
 
+## 1.14.5
+- **"Qual IA gerou?" (Configurações)**: escolha uma foto ou vídeo do celular e o app lê os metadados **sem internet**, mostrando **só texto** (a imagem não aparece nem é enviada). Procura: textos do PNG do Stable Diffusion/AUTOMATIC1111 (pedido e modelo) e do ComfyUI (arquivos de modelo do fluxo), XMP (CreatorTool e marca de mídia gerada por IA), etiqueta C2PA/Content Credentials (quem assinou e se é gerada por IA), campos de software e nomes conhecidos de geradores. Botão **Copiar resultado**. Se o site apagou os metadados, diz isso em vez de inventar.
+
 ## 1.14.4
 - **Causa real do "Parent window not found" (AgeVerif)**: o bloqueador de pop-ups do Navegador trocava o `window.open` da página e, depois de um toque, abria o endereço **na mesma aba**: a verificação abria sem a "janela mãe" (`window.opener`). Agora os serviços de verificação (AgeVerif, Yoti, Veriff etc.) usam o `window.open` original, viram uma janela de verdade por cima do site (com câmera e envio de arquivo) e falam com o site normalmente. Pop-ups de anúncio continuam bloqueados.
 - A janela de verificação já nasce com JavaScript, armazenamento e cookies ligados.
