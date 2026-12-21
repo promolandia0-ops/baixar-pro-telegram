@@ -82,6 +82,49 @@ object BrowserMedia {
     @Volatile var pickFile: ((android.content.Intent) -> Boolean)? = null
     @Volatile var askCamera: ((android.webkit.PermissionRequest) -> Unit)? = null
     @Volatile var fileCb: android.webkit.ValueCallback<Array<android.net.Uri>>? = null
+
+    /** Mostra/fecha a janela de verificação por cima do site (registrado pela tela do Navegador). */
+    @Volatile var showPopup: ((WebView) -> Unit)? = null
+    @Volatile var closePopup: (() -> Unit)? = null
+
+    fun isVerifier(url: String): Boolean = try {
+        br.geracaoai.baixartg.web.AdBlock.isVerificadorIdade(android.net.Uri.parse(url).host ?: "")
+    } catch (_: Exception) { false }
+
+    /** Pedido de câmera de qualquer janela do Navegador: o app pergunta a você antes de liberar. */
+    fun onPermission(v: android.view.View, request: android.webkit.PermissionRequest) {
+        val wanted = request.resources.any { it == android.webkit.PermissionRequest.RESOURCE_VIDEO_CAPTURE || it == android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE }
+        val ask = askCamera
+        if (!wanted || ask == null) { try { request.deny() } catch (_: Exception) {}; return }
+        v.post { ask(request) }
+    }
+
+    /** Pedido de arquivo (foto do documento) de qualquer janela do Navegador: abre o seletor do Android. */
+    fun onFile(cb: android.webkit.ValueCallback<Array<android.net.Uri>>, params: android.webkit.WebChromeClient.FileChooserParams): Boolean {
+        fileCb?.onReceiveValue(null)
+        fileCb = cb
+        val pick = pickFile
+        val ok = pick != null && try { pick(params.createIntent()) } catch (_: Exception) { false }
+        if (!ok) { fileCb = null; cb.onReceiveValue(null) }
+        return true
+    }
+
+    /** Janela de verificação: JavaScript, cookies, câmera e arquivo; fecha sozinha quando o serviço chama window.close(). */
+    @android.annotation.SuppressLint("SetJavaScriptEnabled")
+    fun setupPopup(w: WebView) {
+        try {
+            w.settings.javaScriptEnabled = true
+            w.settings.domStorageEnabled = true
+            w.settings.mediaPlaybackRequiresUserGesture = false
+            w.settings.userAgentString = Net.userAgent
+            CookieManager.getInstance().setAcceptThirdPartyCookies(w, true)
+        } catch (_: Exception) {}
+        w.webChromeClient = object : android.webkit.WebChromeClient() {
+            override fun onPermissionRequest(request: android.webkit.PermissionRequest) = onPermission(w, request)
+            override fun onShowFileChooser(v: WebView, cb: android.webkit.ValueCallback<Array<android.net.Uri>>, params: FileChooserParams): Boolean = onFile(cb, params)
+            override fun onCloseWindow(window: WebView) { closePopup?.invoke() }
+        }
+    }
 }
 
 object BrowserRuntime {
@@ -185,10 +228,36 @@ fun BrowserScreen(visible: Boolean = true, onLeaveTab: () -> Unit = {}, onUse: (
         }
     }
     var camAsk by remember { mutableStateOf<android.webkit.PermissionRequest?>(null) }
+    var popup by remember { mutableStateOf<WebView?>(null) }
+    fun closePopupNow() {
+        val p = popup ?: return
+        popup = null
+        try { (p.parent as? ViewGroup)?.removeView(p); p.stopLoading(); p.destroy() } catch (_: Exception) {}
+        // volta para o site já verificado (ele recebe o resultado pela janela mãe; recarregar garante a sessão nova)
+        CookieManager.getInstance().flush()
+    }
     DisposableEffect(Unit) {
         BrowserMedia.pickFile = { i -> try { filePicker.launch(i); true } catch (_: Exception) { false } }
         BrowserMedia.askCamera = { req -> camAsk = req }
-        onDispose { BrowserMedia.pickFile = null; BrowserMedia.askCamera = null }
+        BrowserMedia.showPopup = { w -> popup = w }
+        BrowserMedia.closePopup = { closePopupNow() }
+        onDispose { BrowserMedia.pickFile = null; BrowserMedia.askCamera = null; BrowserMedia.showPopup = null; BrowserMedia.closePopup = null }
+    }
+    popup?.let { pw ->
+        androidx.compose.ui.window.Dialog(onDismissRequest = { closePopupNow() },
+            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false, dismissOnClickOutside = false)) {
+            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                Column(Modifier.fillMaxSize()) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.VerifiedUser, null); Spacer(Modifier.width(8.dp))
+                        Text("Verificação do site", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                        IconButton({ closePopupNow() }) { Icon(Icons.Rounded.Close, "Fechar") }
+                    }
+                    AndroidView(factory = { (pw.parent as? ViewGroup)?.removeView(pw); pw.layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT); pw },
+                        modifier = Modifier.fillMaxSize())
+                }
+            }
+        }
     }
     var analyze by remember { mutableStateOf(false) }
     var doctor by remember { mutableStateOf(false) }
@@ -647,21 +716,34 @@ fun BrowserScreen(visible: Boolean = true, onLeaveTab: () -> Unit = {}, onUse: (
                 override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message?): Boolean {
                     if (!isUserGesture && br.geracaoai.baixartg.web.AdBlock.enabled) return false
                     val href = view.hitTestResult?.extra?.takeIf { it.startsWith("http", true) && view.hitTestResult?.type in setOf(WebView.HitTestResult.SRC_ANCHOR_TYPE, WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE) }
-                    if (href != null) { view.loadUrl(href); return false }
+                    // link comum com target=_blank: abre na mesma aba (como antes); verificação de idade precisa de janela de verdade
+                    if (href != null && !BrowserMedia.isVerifier(href)) { view.loadUrl(href); return false }
                     val tr = resultMsg?.obj as? WebView.WebViewTransport ?: return false
                     val tmp = WebView(view.context)
                     var tmpGone = false
-                    fun dropTmp() { if (tmpGone) return; tmpGone = true; try { tmp.stopLoading(); tmp.destroy() } catch (_: Exception) {} }
+                    var asPopup = false
+                    fun dropTmp() { if (tmpGone || asPopup) return; tmpGone = true; try { tmp.stopLoading(); tmp.destroy() } catch (_: Exception) {} }
                     tmp.webViewClient = object : WebViewClient() {
                         override fun onRenderProcessGone(view: WebView?, detail: android.webkit.RenderProcessGoneDetail?): Boolean =
                             br.geracaoai.baixartg.core.CrashLog.rendererGone("auxiliar", view, detail)
                         private var done = false
-                        fun take(u: String?) {
-                            if (done || u == null) return
-                            if (!u.startsWith("http", true)) return
+                        /** true = a janela auxiliar não deve navegar (o endereço foi para a aba principal). */
+                        fun take(u: String?): Boolean {
+                            if (asPopup) return false
+                            if (done || u == null) return true
+                            if (!u.startsWith("http", true)) return true
+                            // AgeVerif, Yoti etc. conversam com a página do site pela "janela mãe" (window.opener):
+                            // abrir na mesma aba dava "Parent window not found". Aqui vira uma janela por cima do site.
+                            if (BrowserMedia.isVerifier(u) && BrowserMedia.showPopup != null) {
+                                asPopup = true; done = true
+                                BrowserMedia.setupPopup(tmp)
+                                BrowserMedia.showPopup?.invoke(tmp)
+                                return false
+                            }
                             done = true; view.loadUrl(u); tmp.post { dropTmp() }
+                            return true
                         }
-                        override fun shouldOverrideUrlLoading(w: WebView, r: android.webkit.WebResourceRequest): Boolean { take(r.url?.toString()); return true }
+                        override fun shouldOverrideUrlLoading(w: WebView, r: android.webkit.WebResourceRequest): Boolean = take(r.url?.toString())
                         override fun onPageStarted(w: WebView, url: String?, favicon: Bitmap?) { take(url) }
                     }
                     tr.webView = tmp; resultMsg.sendToTarget()

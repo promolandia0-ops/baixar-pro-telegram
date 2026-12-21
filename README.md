@@ -4,6 +4,9 @@ App Android: cole o link de um site → o app percorre o site (mesmo domínio, p
 
 Build: `./gradlew assembleRelease` (keystore em `keystore/`, fora do git).
 
+## 1.14.2
+- **AgeVerif "Parent window not found" corrigido**: serviços de verificação de idade (AgeVerif, Yoti etc.) abrem uma janela própria e conversam com o site pela "janela mãe". O Navegador abria essa janela na mesma aba, no lugar do site, e a verificação não achava a janela mãe. Agora ela abre como **janela por cima do site** (com câmera e envio de arquivo), e fecha sozinha quando a verificação termina (ou no X).
+
 ## 1.14.1
 - **Verificação no Navegador não trava mais**: o Navegador agora abre a **câmera** (selfie) e o **seletor de arquivos** (foto do documento) quando o site pede. Antes o WebView não tinha esse suporte e a verificação feita por você ficava parada. A câmera só é liberada depois que você toca em **Permitir** (o app mostra qual site pediu).
 
