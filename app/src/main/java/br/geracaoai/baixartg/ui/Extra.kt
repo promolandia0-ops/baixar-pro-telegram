@@ -692,7 +692,9 @@ fun BrowserScreen(visible: Boolean = true, onLeaveTab: () -> Unit = {}, onUse: (
                 }
                 override fun doUpdateVisitedHistory(v: WebView, url: String, isReload: Boolean) { if (url != BrowserRuntime.pageUrl) { BrowserRuntime.pageUrl = url; startNetPoll() }; current = url; syncAddress(url); canBack = v.canGoBack(); canFwd = v.canGoForward() }
             }
-            settings.setSupportMultipleWindows(true); settings.javaScriptCanOpenWindowsAutomatically = false
+            // true: a janela nova chega ao onCreateWindow (que barra anúncio e só deixa viver a de verificação de idade).
+            // Com false o WebView barrava antes, e o AgeVerif caía na aba e dava "Parent window not found".
+            settings.setSupportMultipleWindows(true); settings.javaScriptCanOpenWindowsAutomatically = true
             webChromeClient = object : WebChromeClient() {
                 override fun onProgressChanged(v: WebView, p: Int) { progress = p; if (p in 30..90 && br.geracaoai.baixartg.web.AdBlock.enabled) v.evaluateJavascript(br.geracaoai.baixartg.web.AdBlock.COSMETIC_JS) { } }
                 /** O site pediu a câmera (ex.: selfie da verificação): o app pergunta a você antes de liberar. */
@@ -714,8 +716,11 @@ fun BrowserScreen(visible: Boolean = true, onLeaveTab: () -> Unit = {}, onUse: (
                 }
                 /** target=_blank / window.open após toque: abre na MESMA aba. Sem toque do usuário: pop-up bloqueado. */
                 override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message?): Boolean {
-                    if (!isUserGesture && br.geracaoai.baixartg.web.AdBlock.enabled) return false
-                    val href = view.hitTestResult?.extra?.takeIf { it.startsWith("http", true) && view.hitTestResult?.type in setOf(WebView.HitTestResult.SRC_ANCHOR_TYPE, WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE) }
+                    // Pop-up sem toque: antes era barrado direto. Serviços de verificação (AgeVerif etc.) abrem a janela
+                    // um instante DEPOIS do toque (preparam a sessão antes), então chegavam aqui "sem toque" e eram barrados.
+                    // Agora a janela é criada mesmo assim, mas só sobrevive se for de verificação; anúncio continua barrado.
+                    val noGesture = !isUserGesture && br.geracaoai.baixartg.web.AdBlock.enabled
+                    val href = if (noGesture) null else view.hitTestResult?.extra?.takeIf { it.startsWith("http", true) && view.hitTestResult?.type in setOf(WebView.HitTestResult.SRC_ANCHOR_TYPE, WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE) }
                     // link comum com target=_blank: abre na mesma aba (como antes); verificação de idade precisa de janela de verdade
                     if (href != null && !BrowserMedia.isVerifier(href)) { view.loadUrl(href); return false }
                     val tr = resultMsg?.obj as? WebView.WebViewTransport ?: return false
@@ -740,7 +745,10 @@ fun BrowserScreen(visible: Boolean = true, onLeaveTab: () -> Unit = {}, onUse: (
                                 BrowserMedia.showPopup?.invoke(tmp)
                                 return false
                             }
-                            done = true; view.loadUrl(u); tmp.post { dropTmp() }
+                            done = true
+                            // sem toque e não é verificação: é pop-up de anúncio — descarta (não abre em lugar nenhum)
+                            if (!noGesture) view.loadUrl(u)
+                            tmp.post { dropTmp() }
                             return true
                         }
                         override fun shouldOverrideUrlLoading(w: WebView, r: android.webkit.WebResourceRequest): Boolean = take(r.url?.toString())
